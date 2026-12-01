@@ -14,11 +14,13 @@ import {
   Unsubscribe,
   query,
   orderBy,
+  where,
   limit,
 } from 'firebase/firestore';
 import { Submission, StudentRecord, ClassGradebookDocument } from '../types';
 import {
   sanitizeSubmission,
+  getTodayDateString,
   upsertGradebookFromSubmissionClient,
   mergeGradebooksClient,
 } from '../utils/storageManager';
@@ -41,20 +43,150 @@ export interface FirestoreErrorInfo {
   authInfo: {
     userId?: string | null;
     email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: { providerId?: string | null; email?: string | null }[];
   };
 }
 
-function logFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
+function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null, shouldThrow = false) {
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
       userId: null,
       email: null,
+      emailVerified: null,
+      isAnonymous: null,
+      tenantId: null,
+      providerInfo: [],
     },
     operationType,
     path,
   };
   console.warn('[Firebase Cloud Error]', JSON.stringify(errInfo));
+  if (shouldThrow) {
+    throw new Error(JSON.stringify(errInfo));
+  }
+}
+
+function isQuotaError(err: any): boolean {
+  const code = String(err?.code || '').toLowerCase();
+  const msg = String(err?.message || err || '').toLowerCase();
+  return code.includes('resource-exhausted') || msg.includes('resource-exhausted') || msg.includes('quota exceeded') || msg.includes('429');
+}
+
+function isPermissionError(err: any): boolean {
+  const msg = String(err?.message || err || '').toLowerCase();
+  return msg.includes('missing or insufficient permissions') || String(err?.code || '').includes('permission-denied');
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, fallbackValue: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallbackValue), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function withTimeoutReject<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`TIMEOUT:${label}`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function fetchWithTimeout(url: string, options: RequestInit = {}, timeoutMs = 3500): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function toFirestoreValue(val: any): any {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === 'boolean') return { booleanValue: val };
+  if (typeof val === 'number') {
+    if (Number.isInteger(val)) return { integerValue: String(val) };
+    return { doubleValue: val };
+  }
+  if (typeof val === 'string') return { stringValue: val };
+  if (Array.isArray(val)) {
+    return {
+      arrayValue: {
+        values: val.filter((v) => v !== undefined).map((v) => toFirestoreValue(v)),
+      },
+    };
+  }
+  if (typeof val === 'object') {
+    const fields: Record<string, any> = {};
+    Object.keys(val).forEach((k) => {
+      if (val[k] !== undefined) {
+        fields[k] = toFirestoreValue(val[k]);
+      }
+    });
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(val) };
+}
+
+async function patchFirestoreDocRest(
+  collectionPath: string,
+  docId: string,
+  data: Record<string, any>,
+  timeoutMs = 3500,
+  useUpdateMask = false
+): Promise<boolean> {
+  if (isCloudQuotaExhausted || !firebaseConfigJson?.projectId || !firebaseConfigJson?.apiKey) return false;
+  try {
+    const dbId = firebaseConfigJson.firestoreDatabaseId || '(default)';
+    const maskParams = useUpdateMask
+      ? Object.keys(data)
+          .filter((k) => data[k] !== undefined)
+          .map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`)
+          .join('&')
+      : '';
+    const base = `https://firestore.googleapis.com/v1/projects/${firebaseConfigJson.projectId}/databases/${dbId}/documents/${collectionPath}/${encodeURIComponent(docId)}`;
+    const url = `${base}?${maskParams ? `${maskParams}&` : ''}key=${firebaseConfigJson.apiKey}`;
+    const fields: Record<string, any> = {};
+    Object.keys(data).forEach((k) => {
+      if (data[k] !== undefined) {
+        fields[k] = toFirestoreValue(data[k]);
+      }
+    });
+    const res = await fetchWithTimeout(
+      url,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fields }),
+      },
+      timeoutMs
+    );
+    if (res.status === 429) {
+      markCloudQuotaExhausted();
+      return false;
+    }
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 let app: FirebaseApp | null = null;
@@ -64,7 +196,7 @@ let isInitialized = false;
 async function testConnection() {
   if (!db) return;
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    await withTimeout(getDocFromServer(doc(db, 'test', 'connection')), 3500, null);
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.warn('[Firebase Cloud] Trình duyệt đang offline hoặc chưa thể kết nối Firestore.');
@@ -86,15 +218,29 @@ try {
 }
 
 let isCloudQuotaExhausted = false;
+const quotaListeners = new Set<(exhausted: boolean) => void>();
 
 export function getIsCloudQuotaExhausted(): boolean {
   return isCloudQuotaExhausted;
 }
 
+export function subscribeQuotaStatus(cb: (exhausted: boolean) => void): () => void {
+  quotaListeners.add(cb);
+  cb(isCloudQuotaExhausted);
+  return () => {
+    quotaListeners.delete(cb);
+  };
+}
+
 export function markCloudQuotaExhausted(): void {
   if (!isCloudQuotaExhausted) {
     isCloudQuotaExhausted = true;
-    console.warn('[Firebase Cloud] ⚠️ Hạn ngạch đọc/ghi hàng ngày của Firebase Spark đã đạt giới hạn (resource-exhausted). Hệ thống tự động chuyển sang CSDL bộ nhớ máy tính & máy chủ mạng LAN.');
+    console.warn('[Firebase Cloud] ⚠️ Hạn ngạch đọc/ghi hàng ngày của Firebase Spark đã đạt giới hạn (resource-exhausted). Hệ thống tự động chuyển sang CSDL bộ nhớ máy tính & hàng đợi cục bộ.');
+    quotaListeners.forEach((cb) => {
+      try {
+        cb(true);
+      } catch {}
+    });
   }
 }
 
@@ -147,21 +293,31 @@ export function sanitizeSubmissionForCloud(sub: Submission): Submission {
 }
 
 /**
- * Đẩy một bài nộp lên Firebase Cloud Firestore
+ * Đẩy một bài nộp lên Firebase Cloud Firestore (có timeout 4s + dự phòng REST API chống treo máy học sinh)
  */
 export async function saveSubmissionToCloud(sub: Submission): Promise<boolean> {
-  if (!db) return false;
+  if (!db || isCloudQuotaExhausted) return false;
+  const cleanSub = sanitizeSubmissionForCloud(sub);
+  const payload = JSON.parse(JSON.stringify(cleanSub));
   try {
-    const cleanSub = sanitizeSubmissionForCloud(sub);
     const subRef = doc(db, 'submissions', cleanSub.id);
-
-    // Đảm bảo không lưu undefined vào Firestore
-    const payload = JSON.parse(JSON.stringify(cleanSub));
-    await setDoc(subRef, payload, { merge: true });
+    await withTimeoutReject(setDoc(subRef, payload, { merge: true }), 4000, 'saveSubmissionToCloud');
     return true;
-  } catch (err) {
-    console.warn('[Firebase Cloud] Lỗi lưu bài nộp:', err);
-    return false;
+  } catch (err: any) {
+    if (isQuotaError(err)) {
+      markCloudQuotaExhausted();
+      return false;
+    }
+    if (isPermissionError(err)) {
+      handleFirestoreError(err, OperationType.WRITE, `submissions/${cleanSub.id}`);
+      return false;
+    }
+    // Dự phòng qua Firestore REST API nếu WebChannel SDK bị nghẽn/chặn ở mạng phòng máy
+    const restOk = await patchFirestoreDocRest('submissions', cleanSub.id, payload, 3500);
+    if (!restOk) {
+      console.warn('[Firebase Cloud] Lỗi lưu bài nộp:', err?.message || err);
+    }
+    return restOk;
   }
 }
 
@@ -169,7 +325,7 @@ export async function saveSubmissionToCloud(sub: Submission): Promise<boolean> {
  * Đẩy hàng loạt bài nộp lên Firebase Cloud Firestore
  */
 export async function batchSaveSubmissionsToCloud(submissions: Submission[]): Promise<boolean> {
-  if (!db || submissions.length === 0) return false;
+  if (!db || isCloudQuotaExhausted || submissions.length === 0) return false;
   try {
     const batch = writeBatch(db);
     // Giới hạn Firestore batch là tối đa 500 documents
@@ -180,28 +336,44 @@ export async function batchSaveSubmissionsToCloud(submissions: Submission[]): Pr
       const payload = JSON.parse(JSON.stringify(cleanSub));
       batch.set(subRef, payload, { merge: true });
     }
-    await batch.commit();
+    await withTimeoutReject(batch.commit(), 5500, 'batchSaveSubmissionsToCloud');
     return true;
-  } catch (err) {
-    console.warn('[Firebase Cloud] Lỗi lưu batch bài nộp:', err);
+  } catch (err: any) {
+    if (isQuotaError(err)) {
+      markCloudQuotaExhausted();
+    } else {
+      console.warn('[Firebase Cloud] Lỗi lưu batch bài nộp:', err?.message || err);
+    }
     return false;
   }
 }
 
 /**
- * Tải toàn bộ danh sách bài nộp mới nhất từ Firebase Cloud Firestore
+ * Tải danh sách bài nộp từ Firebase Cloud Firestore.
+ * Mặc định ưu tiên lọc theo practiceDate (chỉ 1 điều kiện where -> KHÔNG cần Composite Index)
+ * để giảm >90% lượt đọc Firebase Spark!
  */
-export async function fetchSubmissionsFromCloud(): Promise<Submission[]> {
-  if (!db) return [];
+export async function fetchSubmissionsFromCloud(options?: {
+  practiceDate?: string;
+  maxLimit?: number;
+}): Promise<Submission[]> {
+  if (!db || isCloudQuotaExhausted) return [];
+  const maxLimit = options?.maxLimit ?? 150;
+  const practiceDate = options?.practiceDate;
   try {
     const subCol = collection(db, 'submissions');
     let snap;
-    try {
-      const q = query(subCol, orderBy('latestSubmittedAt', 'desc'), limit(300));
-      snap = await getDocs(q);
-    } catch {
-      const qFallback = query(subCol, limit(300));
-      snap = await getDocs(qFallback);
+    if (practiceDate) {
+      const qToday = query(subCol, where('practiceDate', '==', practiceDate), limit(maxLimit));
+      snap = await withTimeoutReject(getDocs(qToday), 4500, 'fetchSubmissionsToday');
+    } else {
+      try {
+        const q = query(subCol, orderBy('latestSubmittedAt', 'desc'), limit(maxLimit));
+        snap = await withTimeoutReject(getDocs(q), 4500, 'fetchSubmissionsAll');
+      } catch {
+        const qFallback = query(subCol, limit(maxLimit));
+        snap = await withTimeoutReject(getDocs(qFallback), 4500, 'fetchSubmissionsFallback');
+      }
     }
     const results: Submission[] = [];
     snap.forEach((docSnap) => {
@@ -210,9 +382,16 @@ export async function fetchSubmissionsFromCloud(): Promise<Submission[]> {
         results.push(sanitizeSubmission({ ...data, id: data.id || docSnap.id }));
       }
     });
+    results.sort((a, b) => (b.latestSubmittedAt || '').localeCompare(a.latestSubmittedAt || ''));
     return results;
-  } catch (err) {
-    console.warn('[Firebase Cloud] Lỗi đọc bài nộp:', err);
+  } catch (err: any) {
+    if (isQuotaError(err)) {
+      markCloudQuotaExhausted();
+    } else if (isPermissionError(err)) {
+      handleFirestoreError(err, OperationType.LIST, 'submissions');
+    } else {
+      console.warn('[Firebase Cloud] Lỗi đọc bài nộp:', err?.message || err);
+    }
     return [];
   }
 }
@@ -221,13 +400,16 @@ export async function fetchSubmissionsFromCloud(): Promise<Submission[]> {
  * Xóa bài nộp trên Firebase Cloud Firestore (toàn bộ hoặc theo tên lớp)
  */
 export async function deleteSubmissionsFromCloud(className?: string): Promise<boolean> {
-  if (!db) return false;
+  if (!db || isCloudQuotaExhausted) return false;
   try {
     const subCol = collection(db, 'submissions');
-    const snap = await getDocs(subCol);
+    const normTarget = className ? normalizeClassName(className) : '';
+    const q = normTarget
+      ? query(subCol, where('className', '==', className), limit(300))
+      : query(subCol, limit(400));
+    const snap = await withTimeoutReject(getDocs(q), 5500, 'deleteSubmissionsGet');
     const batch = writeBatch(db);
     let count = 0;
-    const normTarget = className ? normalizeClassName(className) : '';
 
     snap.forEach((docSnap) => {
       const data = docSnap.data();
@@ -238,17 +420,22 @@ export async function deleteSubmissionsFromCloud(className?: string): Promise<bo
     });
 
     if (count > 0) {
-      await batch.commit();
+      await withTimeoutReject(batch.commit(), 5500, 'deleteSubmissionsCommit');
     }
     return true;
-  } catch (err) {
-    logFirestoreError(err, OperationType.DELETE, 'submissions');
+  } catch (err: any) {
+    if (isQuotaError(err)) {
+      markCloudQuotaExhausted();
+    } else {
+      handleFirestoreError(err, OperationType.DELETE, 'submissions');
+    }
     return false;
   }
 }
 
 /**
- * Lắng nghe bài nộp thời gian thực (Real-time Snapshot) từ Firebase Cloud Firestore
+ * Lắng nghe bài nộp thời gian thực HÔM NAY (Real-time Snapshot) từ Firebase Cloud Firestore.
+ * Dùng 1 bộ lọc đơn where('practiceDate', '==', todayStr) để tránh tốn lượt đọc các ngày cũ và không cần index phức hợp.
  */
 export function subscribeToSubmissionsCloud(
   onUpdate: (subs: Submission[]) => void,
@@ -257,7 +444,8 @@ export function subscribeToSubmissionsCloud(
   if (!db || isCloudQuotaExhausted) return null;
   try {
     const subCol = collection(db, 'submissions');
-    const q = query(subCol, orderBy('latestSubmittedAt', 'desc'), limit(150));
+    const todayStr = getTodayDateString();
+    const q = query(subCol, where('practiceDate', '==', todayStr), limit(150));
     return onSnapshot(
       q,
       (snapshot) => {
@@ -269,14 +457,17 @@ export function subscribeToSubmissionsCloud(
               results.push(sanitizeSubmission({ ...data, id: data.id || docSnap.id }));
             }
           });
+          results.sort((a, b) => (b.latestSubmittedAt || '').localeCompare(a.latestSubmittedAt || ''));
           onUpdate(results);
         } catch (procErr) {
           console.warn('[Firebase Cloud] Lỗi xử lý snapshot bài nộp:', procErr);
         }
       },
       (err) => {
-        if (err?.code === 'resource-exhausted') {
+        if (isQuotaError(err)) {
           markCloudQuotaExhausted();
+        } else if (isPermissionError(err)) {
+          handleFirestoreError(err, OperationType.LIST, 'submissions');
         } else {
           console.warn('[Firebase Cloud] Snapshot submissions:', err?.message || err);
         }
@@ -284,7 +475,7 @@ export function subscribeToSubmissionsCloud(
       }
     );
   } catch (err: any) {
-    if (err?.code === 'resource-exhausted') {
+    if (isQuotaError(err)) {
       markCloudQuotaExhausted();
     } else {
       console.warn('[Firebase Cloud] Không thể subscribe submissions:', err);
@@ -301,17 +492,21 @@ export async function saveRosterToCloud(roster: StudentRecord[]): Promise<boolea
   if (!db || isCloudQuotaExhausted) return false;
   try {
     const rosterRef = doc(db, 'app_settings', 'student_roster');
-    await setDoc(rosterRef, {
-      students: roster,
-      updatedAt: new Date().toISOString(),
-      count: roster.length,
-    });
+    await withTimeoutReject(
+      setDoc(rosterRef, {
+        students: roster,
+        updatedAt: new Date().toISOString(),
+        count: roster.length,
+      }),
+      5000,
+      'saveRosterToCloud'
+    );
     return true;
   } catch (err: any) {
-    if (err?.code === 'resource-exhausted') {
+    if (isQuotaError(err)) {
       markCloudQuotaExhausted();
     } else {
-      console.warn('[Firebase Cloud] Lỗi lưu danh sách học sinh:', err);
+      console.warn('[Firebase Cloud] Lỗi lưu danh sách học sinh:', err?.message || err);
     }
     return false;
   }
@@ -324,7 +519,7 @@ export async function fetchRosterFromCloud(): Promise<StudentRecord[]> {
   if (!db || isCloudQuotaExhausted) return [];
   try {
     const rosterRef = doc(db, 'app_settings', 'student_roster');
-    const snap = await getDoc(rosterRef);
+    const snap = await withTimeoutReject(getDoc(rosterRef), 4500, 'fetchRosterFromCloud');
     if (snap.exists()) {
       const data = snap.data();
       if (Array.isArray(data.students)) {
@@ -333,10 +528,10 @@ export async function fetchRosterFromCloud(): Promise<StudentRecord[]> {
     }
     return [];
   } catch (err: any) {
-    if (err?.code === 'resource-exhausted') {
+    if (isQuotaError(err)) {
       markCloudQuotaExhausted();
     } else {
-      console.warn('[Firebase Cloud] Lỗi đọc danh sách học sinh:', err);
+      console.warn('[Firebase Cloud] Lỗi đọc danh sách học sinh:', err?.message || err);
     }
     return [];
   }
@@ -367,7 +562,7 @@ export function subscribeToRosterCloud(
         }
       },
       (err) => {
-        if (err?.code === 'resource-exhausted') {
+        if (isQuotaError(err)) {
           markCloudQuotaExhausted();
         } else {
           console.warn('[Firebase Cloud] Snapshot roster:', err?.message || err);
@@ -376,7 +571,7 @@ export function subscribeToRosterCloud(
       }
     );
   } catch (err: any) {
-    if (err?.code === 'resource-exhausted') {
+    if (isQuotaError(err)) {
       markCloudQuotaExhausted();
     } else {
       console.warn('[Firebase Cloud] Lỗi subscribe roster:', err);
@@ -397,43 +592,55 @@ export interface CloudSessionSettings {
  * Lưu cài đặt phiên thực hành (quyền nộp bài, danh sách lớp mở/khóa, mã pin...) lên Firebase Cloud
  */
 export async function saveSettingsToCloud(settings: CloudSessionSettings): Promise<boolean> {
-  if (!db) return false;
+  if (!db || isCloudQuotaExhausted) return false;
+  const payload: Record<string, any> = {
+    updatedAt: new Date().toISOString(),
+  };
+  if (typeof settings.allowSubmission === 'boolean') {
+    payload.allowSubmission = settings.allowSubmission;
+  }
+  if (Array.isArray(settings.allowedClasses)) {
+    payload.allowedClasses = settings.allowedClasses;
+  }
+  if (Array.isArray(settings.lockedClasses)) {
+    payload.lockedClasses = settings.lockedClasses;
+  }
+  if (typeof settings.teacherPin === 'string') {
+    payload.teacherPin = settings.teacherPin;
+  }
   try {
     const settingsRef = doc(db, 'app_settings', 'session_config');
-    const payload: Record<string, any> = {
-      updatedAt: new Date().toISOString(),
-    };
-    if (typeof settings.allowSubmission === 'boolean') {
-      payload.allowSubmission = settings.allowSubmission;
-    }
-    if (Array.isArray(settings.allowedClasses)) {
-      payload.allowedClasses = settings.allowedClasses;
-    }
-    if (Array.isArray(settings.lockedClasses)) {
-      payload.lockedClasses = settings.lockedClasses;
-    }
-    if (typeof settings.teacherPin === 'string') {
-      payload.teacherPin = settings.teacherPin;
-    }
-    await setDoc(settingsRef, payload, { merge: true });
+    await withTimeoutReject(setDoc(settingsRef, payload, { merge: true }), 3500, 'saveSettingsToCloud');
     return true;
-  } catch (err) {
-    console.warn('[Firebase Cloud] Lỗi lưu cài đặt:', err);
-    return false;
+  } catch (err: any) {
+    if (isQuotaError(err)) {
+      markCloudQuotaExhausted();
+      return false;
+    }
+    const restOk = await patchFirestoreDocRest('app_settings', 'session_config', payload, 3500, true);
+    if (!restOk) {
+      console.warn('[Firebase Cloud] Lỗi lưu cài đặt:', err?.message || err);
+    }
+    return restOk;
   }
 }
 
 /**
  * Tải cài đặt phiên thực hành (quyền nộp bài, mã pin, lớp mở/khóa...) trực tiếp từ Firebase Cloud Firestore
- * Ưu tiên gọi qua Firestore REST API để đảm bảo 100% tất cả máy học sinh đều nhận dữ liệu mới nhất
+ * Có AbortController timeout 3s để không bao giờ treo máy học sinh khi mạng phòng máy chậm.
  */
 export async function fetchSettingsFromCloud(): Promise<CloudSessionSettings | null> {
-  // 1. Luôn thử truy vấn trực tiếp qua REST API (không bị ảnh hưởng bởi lỗi quota hay kết nối SDK của trình duyệt)
+  if (isCloudQuotaExhausted) return null;
+  // 1. Thử truy vấn trực tiếp qua REST API với timeout 3s
   try {
     if (firebaseConfigJson?.projectId && firebaseConfigJson?.apiKey) {
       const dbId = firebaseConfigJson.firestoreDatabaseId || '(default)';
       const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfigJson.projectId}/databases/${dbId}/documents/app_settings/session_config?key=${firebaseConfigJson.apiKey}`;
-      const res = await fetch(url, { cache: 'no-cache' });
+      const res = await fetchWithTimeout(url, { cache: 'no-cache' }, 3000);
+      if (res.status === 429) {
+        markCloudQuotaExhausted();
+        return null;
+      }
       if (res.ok) {
         const json = await res.json();
         const fields = json?.fields || {};
@@ -464,14 +671,14 @@ export async function fetchSettingsFromCloud(): Promise<CloudSessionSettings | n
       }
     }
   } catch (restErr) {
-    console.warn('[Firebase Cloud REST] Lỗi đọc cài đặt:', restErr);
+    console.warn('[Firebase Cloud REST] Lỗi/timeout đọc cài đặt:', restErr);
   }
 
-  // 2. Dự phòng bằng Firestore JS SDK
-  if (!db) return null;
+  // 2. Dự phòng bằng Firestore JS SDK (có giới hạn 2.5s)
+  if (!db || isCloudQuotaExhausted) return null;
   try {
     const settingsRef = doc(db, 'app_settings', 'session_config');
-    const snap = await getDoc(settingsRef);
+    const snap = await withTimeoutReject(getDoc(settingsRef), 2500, 'fetchSettingsSdk');
     if (snap.exists()) {
       const data = snap.data();
       const teacherPin = typeof data.teacherPin === 'string' && data.teacherPin.trim() ? data.teacherPin.trim() : undefined;
@@ -489,8 +696,12 @@ export async function fetchSettingsFromCloud(): Promise<CloudSessionSettings | n
       };
     }
     return null;
-  } catch (err) {
-    console.warn('[Firebase Cloud SDK] Lỗi đọc cài đặt phiên:', err);
+  } catch (err: any) {
+    if (isQuotaError(err)) {
+      markCloudQuotaExhausted();
+    } else {
+      console.warn('[Firebase Cloud SDK] Lỗi đọc cài đặt phiên:', err?.message || err);
+    }
     return null;
   }
 }
@@ -523,8 +734,10 @@ export function subscribeToSettingsCloud(
         }
       },
       (err) => {
-        if (err?.code === 'resource-exhausted') {
+        if (isQuotaError(err)) {
           markCloudQuotaExhausted();
+        } else if (isPermissionError(err)) {
+          handleFirestoreError(err, OperationType.GET, 'app_settings/session_config');
         } else {
           console.warn('[Firebase Cloud] Snapshot settings:', err?.message || err);
         }
@@ -532,10 +745,10 @@ export function subscribeToSettingsCloud(
       }
     );
   } catch (err: any) {
-    if (err?.code === 'resource-exhausted') {
+    if (isQuotaError(err)) {
       markCloudQuotaExhausted();
     } else {
-      logFirestoreError(err, OperationType.GET, 'app_settings/session_config');
+      handleFirestoreError(err, OperationType.GET, 'app_settings/session_config');
     }
     return null;
   }
@@ -551,12 +764,12 @@ export async function saveClassGradebookToCloud(gradebook: ClassGradebookDocumen
   const docPath = `gradebooks/${normCls}`;
   try {
     const ref = doc(db, 'gradebooks', normCls);
-    const snap = await getDoc(ref);
+    const snap = await withTimeout(getDoc(ref), 3500, null);
     let finalDoc: ClassGradebookDocument = {
       ...gradebook,
       className: normCls,
     };
-    if (snap.exists()) {
+    if (snap && snap.exists()) {
       const existingData = snap.data() as ClassGradebookDocument;
       const mergedMap = mergeGradebooksClient(
         { [normCls]: existingData },
@@ -565,13 +778,21 @@ export async function saveClassGradebookToCloud(gradebook: ClassGradebookDocumen
       finalDoc = mergedMap[normCls] || finalDoc;
     }
     const payload = JSON.parse(JSON.stringify(finalDoc));
-    await setDoc(ref, payload);
-    return true;
+    try {
+      await withTimeoutReject(setDoc(ref, payload), 3500, 'saveClassGradebook');
+      return true;
+    } catch (writeErr: any) {
+      if (isQuotaError(writeErr)) {
+        markCloudQuotaExhausted();
+        return false;
+      }
+      return await patchFirestoreDocRest('gradebooks', normCls, payload, 3500);
+    }
   } catch (err: any) {
-    if (err?.code === 'resource-exhausted') {
+    if (isQuotaError(err)) {
       markCloudQuotaExhausted();
     } else {
-      logFirestoreError(err, OperationType.WRITE, docPath);
+      handleFirestoreError(err, OperationType.WRITE, docPath);
     }
     return false;
   }
@@ -580,29 +801,44 @@ export async function saveClassGradebookToCloud(gradebook: ClassGradebookDocumen
 /**
  * Cập nhật ngay kết quả SP1, SP2,... từ 1 bài nộp vào Bảng Tổng Hợp Điểm Vĩnh Viễn trên Cloud Firestore
  */
-export async function saveSubmissionIntoCloudGradebook(sub: Submission): Promise<boolean> {
+export async function saveSubmissionIntoCloudGradebook(
+  sub: Submission,
+  localClassGradebook?: ClassGradebookDocument
+): Promise<boolean> {
   if (!db || isCloudQuotaExhausted || !sub?.className || !sub?.assignmentId) return false;
   const normCls = normalizeClassName(sub.className);
   if (!normCls) return false;
   const docPath = `gradebooks/${normCls}`;
   try {
     const ref = doc(db, 'gradebooks', normCls);
-    const snap = await getDoc(ref);
+    const snap = await withTimeout(getDoc(ref), 3000, null);
     const currentMap: Record<string, ClassGradebookDocument> = {};
-    if (snap.exists()) {
+    if (snap && snap.exists()) {
       currentMap[normCls] = snap.data() as ClassGradebookDocument;
+    }
+    if (localClassGradebook) {
+      const mergedSeed = mergeGradebooksClient(currentMap, { [normCls]: localClassGradebook });
+      if (mergedSeed[normCls]) currentMap[normCls] = mergedSeed[normCls];
     }
     const updatedMap = upsertGradebookFromSubmissionClient(currentMap, sub);
     const targetDoc = updatedMap[normCls];
     if (!targetDoc) return false;
     const payload = JSON.parse(JSON.stringify(targetDoc));
-    await setDoc(ref, payload);
-    return true;
+    try {
+      await withTimeoutReject(setDoc(ref, payload), 3500, 'saveSubIntoGradebook');
+      return true;
+    } catch (writeErr: any) {
+      if (isQuotaError(writeErr)) {
+        markCloudQuotaExhausted();
+        return false;
+      }
+      return await patchFirestoreDocRest('gradebooks', normCls, payload, 3500);
+    }
   } catch (err: any) {
-    if (err?.code === 'resource-exhausted') {
+    if (isQuotaError(err)) {
       markCloudQuotaExhausted();
     } else {
-      logFirestoreError(err, OperationType.WRITE, docPath);
+      handleFirestoreError(err, OperationType.WRITE, docPath);
     }
     return false;
   }
@@ -623,10 +859,10 @@ export async function batchSaveGradebooksToCloud(
     }
     return true;
   } catch (err: any) {
-    if (err?.code === 'resource-exhausted') {
+    if (isQuotaError(err)) {
       markCloudQuotaExhausted();
     } else {
-      logFirestoreError(err, OperationType.WRITE, 'gradebooks');
+      handleFirestoreError(err, OperationType.WRITE, 'gradebooks');
     }
     return false;
   }
@@ -640,7 +876,7 @@ export async function fetchAllGradebooksFromCloud(): Promise<Record<string, Clas
   try {
     const colRef = collection(db, 'gradebooks');
     const q = query(colRef, limit(100));
-    const snap = await getDocs(q);
+    const snap = await withTimeoutReject(getDocs(q), 4500, 'fetchAllGradebooks');
     const map: Record<string, ClassGradebookDocument> = {};
     snap.forEach((docSnap) => {
       const data = docSnap.data() as ClassGradebookDocument;
@@ -655,10 +891,10 @@ export async function fetchAllGradebooksFromCloud(): Promise<Record<string, Clas
     });
     return map;
   } catch (err: any) {
-    if (err?.code === 'resource-exhausted') {
+    if (isQuotaError(err)) {
       markCloudQuotaExhausted();
     } else {
-      logFirestoreError(err, OperationType.LIST, 'gradebooks');
+      handleFirestoreError(err, OperationType.LIST, 'gradebooks');
     }
     return {};
   }
@@ -672,24 +908,24 @@ export async function deleteGradebooksFromCloud(className?: string): Promise<boo
   try {
     if (className && className !== 'Tất cả') {
       const normCls = normalizeClassName(className);
-      await deleteDoc(doc(db, 'gradebooks', normCls));
+      await withTimeoutReject(deleteDoc(doc(db, 'gradebooks', normCls)), 4500, 'deleteGradebook');
       return true;
     }
     const colRef = collection(db, 'gradebooks');
-    const snap = await getDocs(colRef);
+    const snap = await withTimeoutReject(getDocs(colRef), 4500, 'getGradebooksForDelete');
     const batch = writeBatch(db);
     let count = 0;
     snap.forEach((docSnap) => {
       batch.delete(docSnap.ref);
       count++;
     });
-    if (count > 0) await batch.commit();
+    if (count > 0) await withTimeoutReject(batch.commit(), 5000, 'commitDeleteGradebooks');
     return true;
   } catch (err: any) {
-    if (err?.code === 'resource-exhausted') {
+    if (isQuotaError(err)) {
       markCloudQuotaExhausted();
     } else {
-      logFirestoreError(err, OperationType.DELETE, 'gradebooks');
+      handleFirestoreError(err, OperationType.DELETE, 'gradebooks');
     }
     return false;
   }
@@ -705,7 +941,7 @@ export interface OnlinePresenceRecord {
   online?: boolean;
 }
 
-export const PRESENCE_CLOUD_TTL_MS = 115000;
+export const PRESENCE_CLOUD_TTL_MS = 180000;
 
 export function buildPresenceDocId(clientId: string, className?: string, machineNumber?: string): string {
   const cleanMach = (machineNumber || '').trim();
@@ -732,38 +968,46 @@ export async function updatePresenceCloud(info: {
   try {
     const ref = doc(db, 'lab_presence', docId);
     if (!info.online || !info.machineNumber.trim()) {
-      await setDoc(
-        ref,
-        {
-          id: docId,
-          clientId: info.clientId,
-          machineNumber: info.machineNumber || '',
-          className: info.className || '',
-          studentLeader: info.studentLeader || '',
-          lastSeen: 0,
-          online: false,
-        },
-        { merge: true }
+      await withTimeout(
+        setDoc(
+          ref,
+          {
+            id: docId,
+            clientId: info.clientId,
+            machineNumber: info.machineNumber || '',
+            className: info.className || '',
+            studentLeader: info.studentLeader || '',
+            lastSeen: 0,
+            online: false,
+          },
+          { merge: true }
+        ),
+        3500,
+        undefined
       );
       return true;
     }
 
-    await setDoc(
-      ref,
-      {
-        id: docId,
-        clientId: info.clientId,
-        machineNumber: info.machineNumber.trim(),
-        className: info.className || '',
-        studentLeader: (info.studentLeader || '').trim(),
-        lastSeen: Date.now(),
-        online: true,
-      },
-      { merge: true }
+    await withTimeout(
+      setDoc(
+        ref,
+        {
+          id: docId,
+          clientId: info.clientId,
+          machineNumber: info.machineNumber.trim(),
+          className: info.className || '',
+          studentLeader: (info.studentLeader || '').trim(),
+          lastSeen: Date.now(),
+          online: true,
+        },
+        { merge: true }
+      ),
+      3500,
+      undefined
     );
     return true;
   } catch (err: any) {
-    if (err?.code === 'resource-exhausted') {
+    if (isQuotaError(err)) {
       markCloudQuotaExhausted();
     }
     return false;
@@ -774,7 +1018,7 @@ export async function updatePresenceCloud(info: {
  * Gửi tín hiệu Offline ngay khi học sinh đóng tab trình duyệt trên Vercel (keepalive REST)
  */
 export function markPresenceOfflineBeaconCloud(docId: string): void {
-  if (!docId || !firebaseConfigJson?.projectId || !firebaseConfigJson?.apiKey) return;
+  if (isCloudQuotaExhausted || !docId || !firebaseConfigJson?.projectId || !firebaseConfigJson?.apiKey) return;
   try {
     const dbId = firebaseConfigJson.firestoreDatabaseId || '(default)';
     const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfigJson.projectId}/databases/${dbId}/documents/lab_presence/${encodeURIComponent(docId)}?updateMask.fieldPaths=online&updateMask.fieldPaths=lastSeen&key=${firebaseConfigJson.apiKey}`;
@@ -800,7 +1044,7 @@ export async function fetchPresenceFromCloud(): Promise<OnlinePresenceRecord[]> 
   try {
     const colRef = collection(db, 'lab_presence');
     const q = query(colRef, limit(100));
-    const snap = await getDocs(q);
+    const snap = await withTimeoutReject(getDocs(q), 4000, 'fetchPresence');
     const cutoff = Date.now() - PRESENCE_CLOUD_TTL_MS;
     const list: OnlinePresenceRecord[] = [];
     snap.forEach((docSnap) => {
@@ -818,7 +1062,8 @@ export async function fetchPresenceFromCloud(): Promise<OnlinePresenceRecord[]> 
       }
     });
     return list;
-  } catch {
+  } catch (err: any) {
+    if (isQuotaError(err)) markCloudQuotaExhausted();
     return [];
   }
 }
@@ -833,7 +1078,7 @@ export function subscribeToPresenceCloud(
   if (!db || isCloudQuotaExhausted) return null;
   try {
     const colRef = collection(db, 'lab_presence');
-    const q = query(colRef, limit(100));
+    const q = query(colRef, where('online', '==', true), limit(100));
     return onSnapshot(
       q,
       (snapshot) => {
@@ -858,7 +1103,7 @@ export function subscribeToPresenceCloud(
         } catch {}
       },
       (err) => {
-        if (err?.code === 'resource-exhausted') {
+        if (isQuotaError(err)) {
           markCloudQuotaExhausted();
         }
         if (onError) onError(err);

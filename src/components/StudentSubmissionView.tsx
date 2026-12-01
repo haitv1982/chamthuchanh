@@ -335,24 +335,21 @@ export const StudentSubmissionView: React.FC<StudentSubmissionViewProps> = ({
     }
     // 4. File Bảng tính Excel (.xlsx, .xls)
     else if (ext === 'xlsx' || ext === 'xls') {
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        try {
-          const buffer = new Uint8Array(e.target?.result as ArrayBuffer);
-          const workbook = XLSX.read(buffer, { type: 'array', cellFormula: true });
-          let sheetDetails = `[BẢNG TÍNH EXCEL: ${file.name}]\n`;
-          workbook.SheetNames.forEach((sheetName) => {
-            sheetDetails += `\n--- TRANG TÍNH: ${sheetName} ---\n`;
-            const worksheet = workbook.Sheets[sheetName];
-            const csv = XLSX.utils.sheet_to_csv(worksheet);
-            sheetDetails += csv.slice(0, 5000);
-          });
-          setFileContent(sheetDetails);
-        } catch {
-          setFileContent(`[Tệp Excel: ${file.name}, dung lượng ${file.size} bytes]`);
-        }
-      };
-      reader.readAsArrayBuffer(file);
+      try {
+        const arrBuf = await file.arrayBuffer();
+        const buffer = new Uint8Array(arrBuf);
+        const workbook = XLSX.read(buffer, { type: 'array', cellFormula: true });
+        let sheetDetails = `[BẢNG TÍNH EXCEL: ${file.name}]\n`;
+        workbook.SheetNames.forEach((sheetName) => {
+          sheetDetails += `\n--- TRANG TÍNH: ${sheetName} ---\n`;
+          const worksheet = workbook.Sheets[sheetName];
+          const csv = XLSX.utils.sheet_to_csv(worksheet);
+          sheetDetails += csv.slice(0, 5000);
+        });
+        setFileContent(sheetDetails);
+      } catch {
+        setFileContent(`[Tệp Excel: ${file.name}, dung lượng ${file.size} bytes]`);
+      }
     }
     // 5. File Hình ảnh sơ đồ / đồ họa (.png, .jpg, .jpeg, .webp, .svg, .bmp, .gif, .ico, .jfif)
     else if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'ico', 'jfif'].includes(ext)) {
@@ -370,12 +367,12 @@ export const StudentSubmissionView: React.FC<StudentSubmissionViewProps> = ({
     }
     // 6. File Văn bản, Code Python (.py), C++ (.cpp), HTML (.html), Text (.txt)
     else {
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        const text = e.target?.result as string;
+      try {
+        const text = await file.text();
         setFileContent(text || `[Tệp sản phẩm: ${file.name}, dung lượng ${file.size} bytes]`);
-      };
-      reader.readAsText(file);
+      } catch {
+        setFileContent(`[Tệp sản phẩm: ${file.name}, dung lượng ${file.size} bytes]`);
+      }
     }
   };
 
@@ -393,6 +390,8 @@ export const StudentSubmissionView: React.FC<StudentSubmissionViewProps> = ({
 
   // Nộp bài và chấm AI
   const handleGradeWithAI = async () => {
+    if (isGrading) return;
+
     // 0. Kiểm tra quyền nộp bài
     if (!allowSubmission) {
       setErrorMsg('🔒 Giáo viên đang khóa nhận bài nộp. Thầy/Cô chưa bật cho phép nộp bài. Em hãy tiếp tục hoàn thiện trên máy nhé!');
@@ -422,9 +421,12 @@ export const StudentSubmissionView: React.FC<StudentSubmissionViewProps> = ({
     setIsGrading(true);
     setGradingStep('Hệ thống đang tải tệp sản phẩm lên máy chủ...');
 
+    let stepTimer1: ReturnType<typeof setTimeout> | undefined;
+    let stepTimer2: ReturnType<typeof setTimeout> | undefined;
+
     try {
-      setTimeout(() => setGradingStep('AI đang đối chiếu từng bước với yêu cầu đề bài...'), 300);
-      setTimeout(() => setGradingStep('AI phân tích cấu trúc sản phẩm và chuẩn Tin học...'), 700);
+      stepTimer1 = setTimeout(() => setGradingStep('AI đang đối chiếu từng bước với yêu cầu đề bài...'), 300);
+      stepTimer2 = setTimeout(() => setGradingStep('AI phân tích cấu trúc sản phẩm và chuẩn Tin học...'), 700);
 
       const fileExt = (selectedFile.name.split('.').pop() || '').toLowerCase();
       const isActualImageFile = ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'svg'].includes(fileExt);
@@ -457,6 +459,8 @@ export const StudentSubmissionView: React.FC<StudentSubmissionViewProps> = ({
     } catch (err: any) {
       setErrorMsg(err.message || 'Có lỗi xảy ra khi chấm bài. Vui lòng thử lại.');
     } finally {
+      if (stepTimer1) clearTimeout(stepTimer1);
+      if (stepTimer2) clearTimeout(stepTimer2);
       setIsGrading(false);
       setGradingStep('');
     }

@@ -56,6 +56,7 @@ import {
   buildPresenceDocId,
   fetchPresenceFromCloud,
   subscribeToPresenceCloud,
+  subscribeQuotaStatus,
   PRESENCE_CLOUD_TTL_MS,
 } from './services/firebase';
 
@@ -222,7 +223,10 @@ export default function App() {
   }, [studentRoster]);
 
   // Tải & Đồng bộ hai chiều danh sách học sinh giữa Máy Giáo Viên, Máy Học Sinh và Firebase Cloud
+  const isFetchingRosterRef = React.useRef<boolean>(false);
   const fetchRosterLatest = async () => {
+    if (isFetchingRosterRef.current) return;
+    isFetchingRosterRef.current = true;
     try {
       const localSaved = localStorage.getItem('labgrade_student_roster');
       let localList: StudentRecord[] = [];
@@ -272,18 +276,29 @@ export default function App() {
       }
     } catch (err) {
       console.warn('Lỗi đồng bộ danh sách học sinh:', err);
+    } finally {
+      isFetchingRosterRef.current = false;
     }
   };
 
   useEffect(() => {
-    fetchRosterLatest();
-    // Thử lại sau 2.5s và 6s để đảm bảo các máy mạng chậm hoặc máy học sinh tải trang đều nhận được danh sách
-    const t1 = setTimeout(() => fetchRosterLatest(), 2500);
-    const t2 = setTimeout(() => fetchRosterLatest(), 6000);
-    return () => {
-      clearTimeout(t1);
-      clearTimeout(t2);
-    };
+    if (isBackendConfigured()) {
+      fetchRosterLatest();
+      return;
+    }
+    // Trên Vercel: subscribeToRosterCloud đã tự nạp ngay khi khởi động (chỉ dự phòng 1 lần nếu sau 2.5s vẫn trống)
+    const fallbackTimer = setTimeout(() => {
+      try {
+        const cached = localStorage.getItem('labgrade_student_roster');
+        const parsed = cached ? JSON.parse(cached) : [];
+        if (!Array.isArray(parsed) || parsed.length === 0) {
+          fetchRosterLatest();
+        }
+      } catch {
+        fetchRosterLatest();
+      }
+    }, 2500);
+    return () => clearTimeout(fallbackTimer);
   }, []);
 
   // Tự động nhận diện lớp đang có học sinh trong CSDL khi máy học sinh mới truy cập lần đầu
@@ -384,6 +399,13 @@ export default function App() {
 
   // Trạng thái kết nối kênh thời gian thực (Server-Sent Events) tới máy chủ CSDL
   const [isRealtimeConnected, setIsRealtimeConnected] = useState<boolean>(false);
+  const [cloudQuotaExhausted, setCloudQuotaExhausted] = useState<boolean>(false);
+
+  useEffect(() => {
+    return subscribeQuotaStatus((exhausted) => {
+      setCloudQuotaExhausted(exhausted);
+    });
+  }, []);
 
   // Kênh thời gian thực liên thông dữ liệu tức thời giữa Máy Giáo Viên và tất cả Máy Học Sinh
   useEffect(() => {
@@ -576,51 +598,22 @@ export default function App() {
     const useCloudFallbackOnly = !isBackendConfigured();
 
     if (isFirebaseReady && useCloudFallbackOnly) {
-      // Tải cài đặt và mã PIN mới nhất từ đám mây khi khởi động
-      fetchSettingsFromCloud().then((cloudSettings) => {
-        if (!cloudSettings) return;
-        if (typeof cloudSettings.allowSubmission === 'boolean') {
-          setAllowSubmission(cloudSettings.allowSubmission);
-          try {
-            localStorage.setItem('labgrade_allow_submission', String(cloudSettings.allowSubmission));
-          } catch {}
-        }
-        if (Array.isArray(cloudSettings.allowedClasses)) {
-          setAllowedClasses(cloudSettings.allowedClasses);
-          try {
-            localStorage.setItem('labgrade_allowed_classes', JSON.stringify(cloudSettings.allowedClasses));
-          } catch {}
-        }
-        if (Array.isArray(cloudSettings.lockedClasses)) {
-          setLockedClasses(cloudSettings.lockedClasses);
-          try {
-            localStorage.setItem('labgrade_locked_classes', JSON.stringify(cloudSettings.lockedClasses));
-          } catch {}
-        }
-        if (typeof cloudSettings.teacherPin === 'string' && cloudSettings.teacherPin.trim()) {
-          const pin = cloudSettings.teacherPin.trim();
-          try {
-            localStorage.setItem('labgrade_teacher_pin_v1', pin);
-            localStorage.setItem('labgrade_teacher_pin', pin);
-          } catch {}
-        }
-      }).catch(() => {});
-
-      // Máy học sinh chỉ tải danh sách bài nộp 1 lần khi mở trang (tiết kiệm 95% lượt đọc Firestore)
-      fetchSubmissionsFromCloud().then((cloudSubs) => {
-        if (Array.isArray(cloudSubs) && cloudSubs.length > 0) {
-          const pruned = pruneOldSubmissions(cloudSubs);
-          setSubmissions(pruned);
-          saveSubmissionsSafely(pruned);
-          setPermanentGradebooks((prev) => {
-            let next = prev;
-            pruned.forEach((s) => {
-              next = upsertGradebookFromSubmissionClient(next, s);
+      // Máy học sinh chỉ tải bài nộp HÔM NAY 1 lần khi mở trang (tối đa 60 doc -> giảm >95% lượt đọc Firestore)
+      if (!isTeacherRole) {
+        fetchSubmissionsFromCloud({ practiceDate: getTodayDateString(), maxLimit: 60 }).then((cloudSubs) => {
+          if (Array.isArray(cloudSubs) && cloudSubs.length > 0) {
+            const pruned = pruneOldSubmissions(cloudSubs);
+            setSubmissions((prev) => {
+              const map = new Map<string, Submission>();
+              prev.forEach((s) => map.set(s.id, s));
+              pruned.forEach((s) => map.set(s.id, s));
+              const merged = pruneOldSubmissions(Array.from(map.values()));
+              saveSubmissionsSafely(merged);
+              return merged;
             });
-            return next;
-          });
-        }
-      }).catch(() => {});
+          }
+        }).catch(() => {});
+      }
 
       unsubCloudRoster = subscribeToRosterCloud(
         (cloudRoster) => {
@@ -659,6 +652,7 @@ export default function App() {
             try {
               localStorage.setItem('labgrade_teacher_pin_v1', pin);
               localStorage.setItem('labgrade_teacher_pin', pin);
+              window.dispatchEvent(new CustomEvent('labgrade_pin_synced', { detail: pin }));
             } catch {}
           }
         },
@@ -666,20 +660,17 @@ export default function App() {
       );
     }
 
-    // 4. Nạp Bảng Tổng Hợp Điểm Vĩnh Viễn từ Firebase Cloud Firestore (nhẹ: ~13 doc/hệ thống)
-    if (isFirebaseReady) {
+    // 4. Nếu có backend (Render/LAN), nạp Bảng Tổng Hợp Điểm Vĩnh Viễn 1 lần cho server khi khởi động
+    if (isFirebaseReady && isBackendConfigured()) {
       fetchAllGradebooksFromCloud().then((cloudGbs) => {
         if (cloudGbs && Object.keys(cloudGbs).length > 0) {
           const merged = mergeGradebooksClient(gradebooksRef.current, cloudGbs);
           setPermanentGradebooks(merged);
-          // Nếu có backend (Render/LAN) nhưng vừa khởi động lại trắng đĩa, đẩy lại vào máy chủ
-          if (isBackendConfigured()) {
-            apiFetch('/api/gradebooks/sync', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ gradebooks: merged }),
-            }, 6000).catch(() => {});
-          }
+          apiFetch('/api/gradebooks/sync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ gradebooks: merged }),
+          }, 6000).catch(() => {});
         }
       }).catch(() => {});
     }
@@ -701,9 +692,16 @@ export default function App() {
     };
   }, []);
 
-  // Chỉ lắng nghe luồng bài nộp & trạng thái Online/Offline Cloud liên tục ở chế độ Giáo viên khi chạy trên Vercel/Hosting tĩnh
+  // Chỉ lắng nghe luồng bài nộp, Bảng điểm tổng hợp & trạng thái Online/Offline Cloud ở chế độ Giáo viên trên Vercel/Hosting tĩnh
   useEffect(() => {
     if (!isFirebaseReady || isBackendConfigured() || !isTeacherRole) return;
+
+    // Giáo viên tải Bảng Điểm Tổng Hợp Vĩnh Viễn (~13 doc) 1 lần khi mở chế độ Giáo viên
+    fetchAllGradebooksFromCloud().then((cloudGbs) => {
+      if (cloudGbs && Object.keys(cloudGbs).length > 0) {
+        setPermanentGradebooks((prev) => mergeGradebooksClient(prev, cloudGbs));
+      }
+    }).catch(() => {});
 
     const unsubCloudSubs = subscribeToSubmissionsCloud(
       (cloudSubs) => {
@@ -874,7 +872,7 @@ export default function App() {
     };
 
     sendCloudHeartbeat();
-    const cloudHbInterval = setInterval(sendCloudHeartbeat, 45000);
+    const cloudHbInterval = setInterval(sendCloudHeartbeat, 75000);
     const handleVisibilityCloud = () => {
       if (!document.hidden) sendCloudHeartbeat();
     };
@@ -901,7 +899,7 @@ export default function App() {
   const refreshSubmissionsAndStatus = async () => {
     const pendingQueue = getPendingSyncQueue();
 
-    // CHẾ ĐỘ VERCEL + FIREBASE CLOUD (Không gọi /api/* thừa gây tốn băng thông & trả HTML)
+    // CHẾ ĐỘ VERCEL + FIREBASE CLOUD (Tối ưu tối đa lượt đọc Firebase Spark!)
     if (!isBackendConfigured()) {
       if (!isFirebaseReady) return;
       try {
@@ -910,8 +908,28 @@ export default function App() {
           if (okBatch) clearPendingSyncQueue();
         }
 
+        // Máy học sinh chỉ cần đồng bộ cấu hình khóa/mở lớp (1 doc) -> KHÔNG đọc 300 bài nộp của các lớp khác!
+        if (!isTeacherRole) {
+          const cloudSettings = await fetchSettingsFromCloud().catch(() => null);
+          if (cloudSettings) {
+            if (typeof cloudSettings.allowSubmission === 'boolean') {
+              setAllowSubmission(cloudSettings.allowSubmission);
+            }
+            if (Array.isArray(cloudSettings.allowedClasses)) {
+              setAllowedClasses(cloudSettings.allowedClasses);
+            }
+            if (Array.isArray(cloudSettings.lockedClasses)) {
+              setLockedClasses(cloudSettings.lockedClasses);
+            }
+          }
+          setIsRealtimeConnected(true);
+          return;
+        }
+
+        // Giáo viên làm mới thủ công: tải bài nộp HÔM NAY + sổ điểm vĩnh viễn + cài đặt + danh sách HS + trạng thái máy
+        const todayStr = getTodayDateString();
         const [cloudSubs, cloudGbs, cloudSettings, cloudRoster, cloudPresence] = await Promise.all([
-          fetchSubmissionsFromCloud().catch(() => []),
+          fetchSubmissionsFromCloud({ practiceDate: todayStr, maxLimit: 150 }).catch(() => []),
           fetchAllGradebooksFromCloud().catch(() => ({})),
           fetchSettingsFromCloud().catch(() => null),
           fetchRosterFromCloud().catch(() => []),
@@ -934,8 +952,14 @@ export default function App() {
           const cleanCloudSubs = cloudSubs
             .filter((s) => s && !String(s.id).startsWith('mock-'))
             .map((s) => sanitizeSubmission(s));
-          setSubmissions(cleanCloudSubs);
-          saveSubmissionsSafely(cleanCloudSubs);
+          setSubmissions((prev) => {
+            const map = new Map<string, Submission>();
+            prev.forEach((s) => map.set(s.id, s));
+            cleanCloudSubs.forEach((s) => map.set(s.id, s));
+            const merged = pruneOldSubmissions(Array.from(map.values()));
+            saveSubmissionsSafely(merged);
+            return merged;
+          });
 
           setPermanentGradebooks((prev) => {
             let next = cloudGbs && Object.keys(cloudGbs).length > 0
@@ -1547,18 +1571,38 @@ export default function App() {
     localStorage.setItem(STORAGE_KEY_CLASS, userClassName);
   }, [userClassName]);
 
-  // Đồng bộ dữ liệu khi khởi động + polling dự phòng tiết kiệm băng thông
+  // Đồng bộ dữ liệu khi khởi động + polling dự phòng tiết kiệm băng thông & lượt đọc Spark
   useEffect(() => {
-    refreshSubmissionsAndStatus();
-    // Khi chạy trên backend Express (Render/LAN), SSE đã đẩy tức thời nên chỉ cần quét dự phòng mỗi 15s (tiết kiệm >85% băng thông).
-    // Khi chạy trên Vercel, Cloud onSnapshot đã đồng bộ tức thời nên chỉ cần kiểm tra nhẹ mỗi 60s khi tab đang mở.
-    const pollMs = isBackendConfigured() ? 15000 : 60000;
-    const interval = setInterval(() => {
-      if (!document.hidden) {
-        refreshSubmissionsAndStatus();
+    if (isBackendConfigured()) {
+      refreshSubmissionsAndStatus();
+      const interval = setInterval(() => {
+        if (!document.hidden) {
+          refreshSubmissionsAndStatus();
+        }
+      }, 15000);
+      return () => clearInterval(interval);
+    }
+
+    // Khi chạy trên Vercel: Cloud onSnapshot đã đồng bộ tức thời (KHÔNG đọc lại 300 doc mỗi phút!).
+    // Chỉ kiểm tra đẩy lại hàng đợi bài nộp offline nếu trước đó mạng bị gián đoạn.
+    const flushPendingIfAny = () => {
+      if (document.hidden || !isFirebaseReady) return;
+      const pending = getPendingSyncQueue();
+      if (pending.length > 0) {
+        batchSaveSubmissionsToCloud(pending)
+          .then((ok) => {
+            if (ok) clearPendingSyncQueue();
+          })
+          .catch(() => {});
       }
-    }, pollMs);
-    return () => clearInterval(interval);
+    };
+
+    const interval = setInterval(flushPendingIfAny, 45000);
+    window.addEventListener('online', flushPendingIfAny);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('online', flushPendingIfAny);
+    };
   }, []);
 
   const activeAssignment =
@@ -1604,7 +1648,10 @@ export default function App() {
       }
     } else if (isFirebaseReady) {
       try {
-        const cloudSettings = await fetchSettingsFromCloud();
+        const cloudSettings = await Promise.race([
+          fetchSettingsFromCloud(),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
+        ]);
         if (cloudSettings) {
           if (cloudSettings.allowSubmission === false) {
             throw new Error(`🔒 Giáo viên hiện đang KHÓA nhận bài nộp toàn trường.`);
@@ -1844,7 +1891,8 @@ export default function App() {
       saveSubmissionsSafely(next);
       return next;
     });
-    setPermanentGradebooks((prev) => upsertGradebookFromSubmissionClient(prev, updatedSubmission));
+    const nextGradebooksMap = upsertGradebookFromSubmissionClient(gradebooksRef.current, updatedSubmission);
+    setPermanentGradebooks(nextGradebooksMap);
 
     // Phát sóng ngay qua BroadcastChannel tới các tab/máy chiếu mở trên cùng máy
     if (typeof BroadcastChannel !== 'undefined') {
@@ -1858,18 +1906,20 @@ export default function App() {
       } catch {}
     }
 
-    // 1. Lưu vĩnh viễn lên đám mây Google Firebase Firestore (cả bài nộp & bảng tổng hợp SP1, SP2... của lớp)
+    // 1. Lưu vĩnh viễn lên đám mây Google Firebase Firestore (giới hạn chờ tối đa 4.5s để máy học sinh KHÔNG BAO GIỜ bị xoay mãi)
     if (isFirebaseReady) {
-      await Promise.all([
-        saveSubmissionToCloud(updatedSubmission).catch((cloudErr) => {
-          console.warn('[Firebase Cloud] Lỗi lưu bài nộp lên đám mây:', cloudErr);
-          return false;
-        }),
-        saveSubmissionIntoCloudGradebook(updatedSubmission).catch((cloudErr) => {
-          console.warn('[Firebase Cloud] Lỗi lưu sổ điểm SP1, SP2... lên đám mây:', cloudErr);
-          return false;
-        }),
+      const normClsKey = normalizeClassName(updatedSubmission.className);
+      const localClassGb = nextGradebooksMap[normClsKey];
+      const cloudSaveOk = await Promise.race([
+        Promise.all([
+          saveSubmissionToCloud(updatedSubmission).catch(() => false),
+          saveSubmissionIntoCloudGradebook(updatedSubmission, localClassGb).catch(() => false),
+        ]).then(([subOk]) => Boolean(subOk)),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 4500)),
       ]);
+      if (!cloudSaveOk) {
+        queuePendingSync(updatedSubmission);
+      }
     }
 
     // 2. Nếu có backend phòng máy (LAN / Render), lưu đồng bộ tức thời vào CSDL đĩa
@@ -2043,6 +2093,25 @@ export default function App() {
         onOpenStudentRosterModal={() => setIsStudentRosterModalOpen(true)}
         isRealtimeConnected={isRealtimeConnected}
       />
+
+      {/* Cảnh báo rõ ràng cho Giáo viên nếu Firebase Spark chạm hạn ngạch miễn phí 50.000 lượt đọc/ngày */}
+      {isTeacherRole && cloudQuotaExhausted && !isBackendConfigured() && (
+        <div className="bg-amber-50 border-b border-amber-300 text-amber-950 px-4 py-2.5 text-xs sm:text-sm">
+          <div className="w-full max-w-[98%] 2xl:max-w-[1900px] mx-auto flex flex-wrap items-center justify-between gap-2">
+            <span className="font-bold">
+              ⚠️ CSDL đám mây Firebase miễn phí (Spark) đã đạt giới hạn lượt đọc/ghi trong ngày (50.000 lượt đọc/ngày). Máy học sinh vẫn chấm điểm bình thường nhưng đồng bộ đám mây sẽ tự động khôi phục vào ngày mai (hoặc khi nâng cấp gói Blaze trong Firebase Console).
+            </span>
+            <a
+              href="https://console.firebase.google.com/project/arcane-folio-c7c1c/firestore/databases/ai-studio-hthngchmimthchnh-2c05f1c4-5a7a-4961-8c86-055aff6e798f/data?openUpgradeDialog=true"
+              target="_blank"
+              rel="noreferrer"
+              className="px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg text-xs shrink-0 transition"
+            >
+              Kiểm tra hạn ngạch Firebase
+            </a>
+          </div>
+        </div>
+      )}
 
       {/* Main Student Workspace (Single focused interface without scrolling) */}
       <main className="flex-1 pb-10">

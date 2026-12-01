@@ -220,11 +220,11 @@ export const ProjectorLiveBoard: React.FC<ProjectorLiveBoardProps> = ({
       }
     });
 
-    // 2. Kênh Firebase Firestore đám mây (chỉ dùng khi chạy trên Vercel/hosting tĩnh chưa có máy chủ LAN)
+    // 2. Kênh Firebase Firestore đám mây (chỉ tự đăng ký thêm nếu chưa bật ở App cấp Giáo viên để tránh trùng lặp lượt đọc)
     let unsubCloudSubs: (() => void) | null = null;
     let unsubCloudPresence: (() => void) | null = null;
     let prunePresenceTimer: any = null;
-    if (isFirebaseReady && !isBackendConfigured()) {
+    if (isFirebaseReady && !isBackendConfigured() && !isTeacher) {
       unsubCloudSubs = subscribeToSubmissionsCloud((cloudSubs) => {
         if (Array.isArray(cloudSubs)) {
           const todayStr = getTodayDateString();
@@ -234,7 +234,6 @@ export const ProjectorLiveBoard: React.FC<ProjectorLiveBoardProps> = ({
             .filter((s) => s.practiceDate === todayStr || isSubmittedToday(s.latestSubmittedAt, todayStr));
 
           setLiveSubmissions((prev) => {
-            // Phát hiện máy vừa mới nộp bài để làm nổi bật tức thì
             const newlyUpdated = valid.find((s) => {
               const old = prev.find((o) => o.id === s.id);
               return !old || s.attempts?.length !== old.attempts?.length || s.highestScore !== old.highestScore;
@@ -269,7 +268,7 @@ export const ProjectorLiveBoard: React.FC<ProjectorLiveBoardProps> = ({
       if (unsubCloudPresence) unsubCloudPresence();
       if (prunePresenceTimer) clearInterval(prunePresenceTimer);
     };
-  }, []);
+  }, [isTeacher]);
 
   // 3. Tự động quét dự phòng tiết kiệm băng thông (chỉ chạy khi kết nối backend LAN/Render)
   const liveSubmissionsRef = React.useRef<Submission[]>(liveSubmissions);

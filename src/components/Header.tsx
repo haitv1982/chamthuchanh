@@ -46,7 +46,6 @@ import {
   isFirebaseReady,
   saveSettingsToCloud,
   fetchSettingsFromCloud,
-  subscribeToSettingsCloud,
 } from '../services/firebase';
 
 const STORAGE_KEY_TEACHER_PIN = 'labgrade_teacher_pin_v1';
@@ -168,36 +167,15 @@ export const Header: React.FC<HeaderProps> = ({
     }
   }, [isServerConfigModalOpen]);
 
-  // Đồng bộ mã PIN thời gian thực từ Firebase Cloud, máy chủ hoặc từ máy Giáo viên qua BroadcastChannel & SSE
+  // Đồng bộ mã PIN thời gian thực từ App.tsx (kênh Firestore đơn), BroadcastChannel & SSE
   useEffect(() => {
-    // 1. Tải và lắng nghe cài đặt mã PIN từ Firebase Cloud Firestore (chỉ kích hoạt trên hosting tĩnh Vercel/GitHub Pages)
-    let unsubCloudSettings: (() => void) | null = null;
-    if (isFirebaseReady && !isBackendConfigured()) {
-      fetchSettingsFromCloud().then((cloudSettings) => {
-        if (cloudSettings?.teacherPin) {
-          const pin = cloudSettings.teacherPin.trim();
-          setTeacherPin(pin);
-          try {
-            localStorage.setItem(STORAGE_KEY_TEACHER_PIN, pin);
-            localStorage.setItem('labgrade_teacher_pin', pin);
-          } catch {}
-        }
-      }).catch(() => {});
-
-      unsubCloudSettings = subscribeToSettingsCloud(
-        (cloudSettings) => {
-          if (cloudSettings.teacherPin) {
-            const pin = cloudSettings.teacherPin.trim();
-            setTeacherPin(pin);
-            try {
-              localStorage.setItem(STORAGE_KEY_TEACHER_PIN, pin);
-              localStorage.setItem('labgrade_teacher_pin', pin);
-            } catch {}
-          }
-        },
-        () => {}
-      );
-    }
+    const handlePinSynced = (e: Event) => {
+      const customEv = e as CustomEvent<string>;
+      if (customEv?.detail && typeof customEv.detail === 'string') {
+        setTeacherPin(customEv.detail.trim());
+      }
+    };
+    window.addEventListener('labgrade_pin_synced', handlePinSynced);
 
     // 2. Kênh BroadcastChannel giữa các tab trên cùng máy
     let bc: BroadcastChannel | null = null;
@@ -228,7 +206,7 @@ export const Header: React.FC<HeaderProps> = ({
     });
 
     return () => {
-      if (unsubCloudSettings) unsubCloudSettings();
+      window.removeEventListener('labgrade_pin_synced', handlePinSynced);
       if (bc) bc.close();
       unsub();
     };
