@@ -24,6 +24,7 @@ import {
   queuePendingSync,
   getPendingSyncQueue,
   clearPendingSyncQueue,
+  purgeStalePendingSyncQueue,
   purgeAllLegacySubmissions,
   loadGradebooksSafely,
   saveGradebooksSafely,
@@ -75,6 +76,23 @@ function analyzeStudentWork(params: {
 }
 
 export default function App() {
+  const todaySessionStr = getTodayDateString();
+
+  // Tự động làm sạch phiên làm việc cũ khi sang ngày mới (giữ nguyên Bảng điểm vĩnh viễn và Danh sách lớp)
+  useState(() => {
+    try {
+      const lastDate = localStorage.getItem('labgrade_last_session_date');
+      if (lastDate !== todaySessionStr) {
+        purgeStalePendingSyncQueue(todaySessionStr);
+        localStorage.removeItem('labgrade_student_leader');
+        localStorage.removeItem('labgrade_group_members');
+        localStorage.removeItem('labgrade_machine_checkin_date');
+        localStorage.setItem('labgrade_last_session_date', todaySessionStr);
+      }
+    } catch {}
+    return true;
+  });
+
   // Load initial assignments (Grade 6, Grade 7, Grade 8 & Grade 9 official products SP01 - SP14)
   const [assignments, setAssignments] = useState<Assignment[]>(() => {
     try {
@@ -136,15 +154,9 @@ export default function App() {
     return loadSubmissionsSafely([]);
   });
 
-  // Bảng tổng hợp điểm vĩnh viễn theo lớp (lưu trữ toàn bộ SP1, SP2, SP3... qua mọi tiết học)
+  // Bảng tổng hợp điểm vĩnh viễn theo lớp (chỉ nạp từ kho bảng điểm vĩnh viễn, không tự động cộng dồn lại bài nộp cũ)
   const [permanentGradebooks, setPermanentGradebooks] = useState<Record<string, ClassGradebookDocument>>(() => {
-    const initialGbs = loadGradebooksSafely();
-    const initialSubs = loadSubmissionsSafely([]);
-    let rebuilt = initialGbs;
-    initialSubs.forEach((s) => {
-      rebuilt = upsertGradebookFromSubmissionClient(rebuilt, s);
-    });
-    return rebuilt;
+    return loadGradebooksSafely();
   });
 
   const gradebooksRef = React.useRef<Record<string, ClassGradebookDocument>>(permanentGradebooks);
@@ -175,7 +187,14 @@ export default function App() {
     return localStorage.getItem('labgrade_student_leader') || '';
   });
   const [hasExplicitMachine, setHasExplicitMachine] = useState<boolean>(() => {
-    return Boolean(localStorage.getItem('labgrade_machine_number') || localStorage.getItem('labgrade_student_leader'));
+    try {
+      return (
+        localStorage.getItem('labgrade_machine_checkin_date') === todaySessionStr &&
+        Boolean(localStorage.getItem('labgrade_student_leader') || localStorage.getItem('labgrade_machine_number'))
+      );
+    } catch {
+      return false;
+    }
   });
   const [onlineMachines, setOnlineMachines] = useState<Array<{
     clientId: string;
@@ -379,8 +398,7 @@ export default function App() {
 
   // Kiểm tra quyền nộp bài của một lớp cụ thể
   const isClassSubmissionAllowed = (cls?: string): boolean => {
-    if (!cls) return allowSubmission;
-    if (!allowSubmission) return false;
+    if (!cls) return allowSubmission || (Array.isArray(allowedClasses) && allowedClasses.length > 0);
     const clean = normalizeClassName(cls);
 
     // 1. Nếu lớp nằm trong danh sách BỊ KHÓA -> Dứt khoát không cho phép nộp
@@ -388,12 +406,12 @@ export default function App() {
       return false;
     }
 
-    // 2. Nếu có danh sách lớp mở cụ thể -> Chỉ các lớp trong allowedClasses mới được nộp
-    if (allowedClasses && allowedClasses.length > 0) {
-      return allowedClasses.some((c) => normalizeClassName(c) === clean);
+    // 2. Nếu lớp nằm trong danh sách được mở riêng (ngay cả khi đang khóa toàn trường) -> Cho phép nộp
+    if (allowedClasses && allowedClasses.some((c) => normalizeClassName(c) === clean)) {
+      return true;
     }
 
-    // 3. Nếu chưa chỉ định danh sách lớp mở -> theo allowSubmission chung
+    // 3. Mặc định theo trạng thái chung toàn trường
     return allowSubmission;
   };
 
@@ -598,34 +616,21 @@ export default function App() {
     const useCloudFallbackOnly = !isBackendConfigured();
 
     if (isFirebaseReady && useCloudFallbackOnly) {
-      // Máy học sinh chỉ tải bài nộp HÔM NAY 1 lần khi mở trang (tối đa 60 doc -> giảm >95% lượt đọc Firestore)
-      if (!isTeacherRole) {
-        fetchSubmissionsFromCloud({ practiceDate: getTodayDateString(), maxLimit: 60 }).then((cloudSubs) => {
-          if (Array.isArray(cloudSubs) && cloudSubs.length > 0) {
-            const pruned = pruneOldSubmissions(cloudSubs);
-            setSubmissions((prev) => {
-              const map = new Map<string, Submission>();
-              prev.forEach((s) => map.set(s.id, s));
-              pruned.forEach((s) => map.set(s.id, s));
-              const merged = pruneOldSubmissions(Array.from(map.values()));
-              saveSubmissionsSafely(merged);
-              return merged;
-            });
-          }
-        }).catch(() => {});
+      // Chỉ máy Giáo viên mới đăng ký lắng nghe danh sách học sinh tự động (máy học sinh tải 1 lần nếu bộ nhớ trống)
+      const savedRole = localStorage.getItem('labgrade_user_role') === 'teacher';
+      if (savedRole) {
+        unsubCloudRoster = subscribeToRosterCloud(
+          (cloudRoster) => {
+            if (Array.isArray(cloudRoster) && cloudRoster.length > 0) {
+              setStudentRoster(cloudRoster);
+              try {
+                localStorage.setItem('labgrade_student_roster', JSON.stringify(cloudRoster));
+              } catch {}
+            }
+          },
+          () => {}
+        );
       }
-
-      unsubCloudRoster = subscribeToRosterCloud(
-        (cloudRoster) => {
-          if (Array.isArray(cloudRoster) && cloudRoster.length > 0) {
-            setStudentRoster(cloudRoster);
-            try {
-              localStorage.setItem('labgrade_student_roster', JSON.stringify(cloudRoster));
-            } catch {}
-          }
-        },
-        () => {}
-      );
 
       unsubCloudSettings = subscribeToSettingsCloud(
         (cloudSettings) => {
@@ -692,11 +697,41 @@ export default function App() {
     };
   }, []);
 
-  // Chỉ lắng nghe luồng bài nộp, Bảng điểm tổng hợp & trạng thái Online/Offline Cloud ở chế độ Giáo viên trên Vercel/Hosting tĩnh
+  // Máy học sinh CHỈ tải bài nộp HÔM NAY của đúng số máy mình khi lớp ĐÃ ĐƯỢC MỞ KHÓA và học sinh ĐÃ ĐIỂM DANH hôm nay
+  const fetchedTodayStudentCloudRef = React.useRef<boolean>(false);
   useEffect(() => {
-    if (!isFirebaseReady || isBackendConfigured() || !isTeacherRole) return;
+    if (!isFirebaseReady || isBackendConfigured() || isTeacherRole) return;
+    const isClassActive = isClassSubmissionAllowed(userClassName);
+    const isStudentCheckedInToday = hasExplicitMachine || studentLeader.trim().length > 0;
+    if (!isClassActive || !isStudentCheckedInToday || fetchedTodayStudentCloudRef.current) return;
 
-    // Giáo viên tải Bảng Điểm Tổng Hợp Vĩnh Viễn (~13 doc) 1 lần khi mở chế độ Giáo viên
+    fetchedTodayStudentCloudRef.current = true;
+    const todayStr = getTodayDateString();
+    fetchSubmissionsFromCloud({ practiceDate: todayStr, maxLimit: 40 })
+      .then((cloudSubs) => {
+        if (Array.isArray(cloudSubs) && cloudSubs.length > 0) {
+          const ownMachineSubs = cloudSubs.filter((s) => s.machineNumber === machineNumber);
+          if (ownMachineSubs.length > 0) {
+            setSubmissions((prev) => {
+              const map = new Map<string, Submission>();
+              prev.forEach((s) => map.set(s.id, s));
+              ownMachineSubs.forEach((s) => map.set(s.id, s));
+              const merged = pruneOldSubmissions(Array.from(map.values()));
+              saveSubmissionsSafely(merged);
+              return merged;
+            });
+          }
+        }
+      })
+      .catch(() => {});
+  }, [isTeacherRole, userClassName, allowSubmission, allowedClasses, lockedClasses, hasExplicitMachine, studentLeader, machineNumber]);
+
+  // Chỉ lắng nghe luồng bài nộp, Bảng điểm tổng hợp & trạng thái Online/Offline Cloud ở chế độ Giáo viên khi CÓ LỚP ĐANG MỞ hoặc Giáo viên đang xem Bảng điểm/Máy chiếu
+  useEffect(() => {
+    const hasActiveSession = allowSubmission || allowedClasses.length > 0 || isProjectorOpen || isClassResultsOpen;
+    if (!isFirebaseReady || isBackendConfigured() || !isTeacherRole || !hasActiveSession) return;
+
+    // Giáo viên tải Bảng Điểm Tổng Hợp Vĩnh Viễn (~13 doc) 1 lần khi phiên thực hành/bảng điểm hoạt động
     fetchAllGradebooksFromCloud().then((cloudGbs) => {
       if (cloudGbs && Object.keys(cloudGbs).length > 0) {
         setPermanentGradebooks((prev) => mergeGradebooksClient(prev, cloudGbs));
@@ -706,26 +741,32 @@ export default function App() {
     const unsubCloudSubs = subscribeToSubmissionsCloud(
       (cloudSubs) => {
         if (Array.isArray(cloudSubs)) {
+          const todayStr = getTodayDateString();
+          const todayCloudSubs = cloudSubs.filter(
+            (s) => s.practiceDate === todayStr || isSubmittedToday(s.latestSubmittedAt, todayStr)
+          );
           setSubmissions((prev) => {
             const map = new Map<string, Submission>();
             prev.forEach((s) => map.set(s.id, s));
-            cloudSubs.forEach((s) => map.set(s.id, s));
+            todayCloudSubs.forEach((s) => map.set(s.id, s));
             const merged = pruneOldSubmissions(Array.from(map.values()));
             saveSubmissionsSafely(merged);
+            return merged;
+          });
+          if (todayCloudSubs.length > 0) {
             setPermanentGradebooks((prevGb) => {
               let nextGb = prevGb;
-              merged.forEach((s) => {
+              todayCloudSubs.forEach((s) => {
                 nextGb = upsertGradebookFromSubmissionClient(nextGb, s);
               });
               return nextGb;
             });
-            return merged;
-          });
+          }
           setDbStatus((prev) => ({
             ...prev,
             status: 'connected',
             isPersistent: true,
-            totalSubmissions: cloudSubs.length,
+            totalSubmissions: todayCloudSubs.length,
             lastUpdated: new Date().toLocaleTimeString('vi-VN'),
           }));
           setIsRealtimeConnected(true);
@@ -755,7 +796,7 @@ export default function App() {
       if (unsubCloudPresence) unsubCloudPresence();
       clearInterval(prunePresenceTimer);
     };
-  }, [isTeacherRole]);
+  }, [isTeacherRole, allowSubmission, allowedClasses, isProjectorOpen, isClassResultsOpen]);
 
   // Trạng thái Cơ sở dữ liệu phòng máy (CSDL Lưu trữ thời gian thực)
   const [dbStatus, setDbStatus] = useState<{
@@ -851,8 +892,9 @@ export default function App() {
     // CHẾ ĐỘ 2: Hosting tĩnh Vercel + Cloud Firestore (Không cần Render backend)
     if (!isFirebaseReady) return;
 
-    if (isTeacherRole || !activeMachine) {
-      // Nếu chuyển sang vai trò Giáo Viên trên máy đó -> báo Offline máy trạm nếu trước đó vừa điểm danh
+    const isClassActiveForStudent = isClassSubmissionAllowed(userClassName);
+    if (isTeacherRole || !activeMachine || !isClassActiveForStudent) {
+      // Nếu chuyển sang Giáo Viên hoặc lớp ĐANG KHÓA (chưa cho học sinh thực hành) -> không gửi nhịp tim đám mây
       if (hasExplicitMachine && machineNumber) {
         const docId = buildPresenceDocId(clientId, userClassName, machineNumber);
         markPresenceOfflineBeaconCloud(docId);
@@ -893,11 +935,11 @@ export default function App() {
       window.removeEventListener('beforeunload', handleCloudOffline);
       markPresenceOfflineBeaconCloud(presenceDocId);
     };
-  }, [isTeacherRole, hasExplicitMachine, machineNumber, userClassName, studentLeader]);
+  }, [isTeacherRole, hasExplicitMachine, machineNumber, userClassName, studentLeader, allowSubmission, allowedClasses, lockedClasses]);
 
   // Fetch session status & sync submissions with network timeout protection
   const refreshSubmissionsAndStatus = async () => {
-    const pendingQueue = getPendingSyncQueue();
+    const pendingQueue = purgeStalePendingSyncQueue(getTodayDateString());
 
     // CHẾ ĐỘ VERCEL + FIREBASE CLOUD (Tối ưu tối đa lượt đọc Firebase Spark!)
     if (!isBackendConfigured()) {
@@ -1272,15 +1314,20 @@ export default function App() {
     let nextLocked = [...lockedClasses];
 
     if (allow) {
-      if (!nextAllowed.some((c) => normalizeClassName(c) === normTarget)) {
-        nextAllowed.push(normTarget);
-      }
       nextLocked = nextLocked.filter((c) => normalizeClassName(c) !== normTarget);
-      setAllowSubmission(true);
+      if (!allowSubmission) {
+        // Đang ở chế độ Khóa Tất Cả -> mở riêng lớp này trong allowedClasses, không làm mở các lớp khác
+        if (!nextAllowed.some((c) => normalizeClassName(c) === normTarget)) {
+          nextAllowed.push(normTarget);
+        }
+      } else {
+        // Đang ở chế độ Mở chung -> bỏ khỏi whitelist để không khóa nhầm các lớp khác
+        nextAllowed = nextAllowed.filter((c) => normalizeClassName(c) !== normTarget);
+      }
     } else {
       // Khóa nộp bài của lớp đó (Giữ nguyên toàn bộ điểm SP1, SP2... đã chấm trong CSDL vĩnh viễn!)
       nextAllowed = nextAllowed.filter((c) => normalizeClassName(c) !== normTarget);
-      if (!nextLocked.some((c) => normalizeClassName(c) === normTarget)) {
+      if (allowSubmission && !nextLocked.some((c) => normalizeClassName(c) === normTarget)) {
         nextLocked.push(normTarget);
       }
     }
@@ -1290,13 +1337,13 @@ export default function App() {
     try {
       localStorage.setItem('labgrade_allowed_classes', JSON.stringify(nextAllowed));
       localStorage.setItem('labgrade_locked_classes', JSON.stringify(nextLocked));
-      localStorage.setItem('labgrade_allow_submission', String(allow ? true : allowSubmission));
+      localStorage.setItem('labgrade_allow_submission', String(allowSubmission));
 
       if (typeof BroadcastChannel !== 'undefined') {
         const bc = new BroadcastChannel('labgrade_session_channel');
         bc.postMessage({
           type: 'SUBMISSION_PERMISSION_CHANGED',
-          allow: allow ? true : allowSubmission,
+          allow: allowSubmission,
           targetClass: normTarget,
           allowedClasses: nextAllowed,
           lockedClasses: nextLocked,
@@ -1308,7 +1355,7 @@ export default function App() {
     // Đồng bộ tức thời lên Google Firebase Cloud Firestore (để máy xách tay và máy bàn thấy nhau ngay)
     if (isFirebaseReady) {
       await saveSettingsToCloud({
-        allowSubmission: allow ? true : allowSubmission,
+        allowSubmission,
         allowedClasses: nextAllowed,
         lockedClasses: nextLocked,
       }).catch((cloudErr) => {
@@ -1337,7 +1384,7 @@ export default function App() {
   const handleToggleAllClassesPermission = async (allow: boolean) => {
     const allKnown = getAllKnownClasses();
     const nextAllowed: string[] = [];
-    const nextLocked: string[] = allow ? [] : allKnown;
+    const nextLocked: string[] = [];
 
     setAllowSubmission(allow);
     setAllowedClasses(nextAllowed);
@@ -1583,13 +1630,12 @@ export default function App() {
       return () => clearInterval(interval);
     }
 
-    // Khi chạy trên Vercel: Cloud onSnapshot đã đồng bộ tức thời (KHÔNG đọc lại 300 doc mỗi phút!).
-    // Chỉ kiểm tra đẩy lại hàng đợi bài nộp offline nếu trước đó mạng bị gián đoạn.
+    // Khi chạy trên Vercel: CHỈ đẩy lại hàng đợi bài nộp HÔM NAY (loại bỏ triệt để bài cũ ngày trước)
     const flushPendingIfAny = () => {
       if (document.hidden || !isFirebaseReady) return;
-      const pending = getPendingSyncQueue();
-      if (pending.length > 0) {
-        batchSaveSubmissionsToCloud(pending)
+      const pendingToday = purgeStalePendingSyncQueue(getTodayDateString());
+      if (pendingToday.length > 0 && (isTeacherRole || pendingToday.some((s) => isClassSubmissionAllowed(s.className)))) {
+        batchSaveSubmissionsToCloud(pendingToday)
           .then((ok) => {
             if (ok) clearPendingSyncQueue();
           })
@@ -1603,7 +1649,7 @@ export default function App() {
       clearInterval(interval);
       window.removeEventListener('online', flushPendingIfAny);
     };
-  }, []);
+  }, [isTeacherRole, allowSubmission, allowedClasses, lockedClasses]);
 
   const activeAssignment =
     assignments.find((a) => a.id === activeAssignmentId) || assignments[0] || DEFAULT_ASSIGNMENTS[0];
@@ -1653,15 +1699,14 @@ export default function App() {
           new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
         ]);
         if (cloudSettings) {
-          if (cloudSettings.allowSubmission === false) {
-            throw new Error(`🔒 Giáo viên hiện đang KHÓA nhận bài nộp toàn trường.`);
-          }
           const normClsCheck = normalizeClassName(data.className);
-          if (Array.isArray(cloudSettings.lockedClasses) && cloudSettings.lockedClasses.some((c) => normalizeClassName(c) === normClsCheck)) {
+          const isExplicitLocked = Array.isArray(cloudSettings.lockedClasses) && cloudSettings.lockedClasses.some((c) => normalizeClassName(c) === normClsCheck);
+          const isExplicitAllowed = Array.isArray(cloudSettings.allowedClasses) && cloudSettings.allowedClasses.some((c) => normalizeClassName(c) === normClsCheck);
+          if (isExplicitLocked) {
             throw new Error(`🔒 Giáo viên hiện đang KHÓA nhận bài nộp của lớp ${data.className.toUpperCase()}.`);
           }
-          if (Array.isArray(cloudSettings.allowedClasses) && cloudSettings.allowedClasses.length > 0 && !cloudSettings.allowedClasses.some((c) => normalizeClassName(c) === normClsCheck)) {
-            throw new Error(`🔒 Lớp ${data.className.toUpperCase()} chưa được giáo viên mở khóa nộp bài.`);
+          if (!isExplicitAllowed && cloudSettings.allowSubmission === false) {
+            throw new Error(`🔒 Giáo viên hiện đang KHÓA nhận bài nộp của lớp ${data.className.toUpperCase()}.`);
           }
         }
       } catch (cloudCheckErr: any) {
@@ -2055,9 +2100,12 @@ export default function App() {
     });
   };
 
-  // Statistics
+  // Statistics (chỉ đếm bài nộp trong ngày hôm nay cho lớp hiện tại)
+  const todayStatsStr = getTodayDateString();
   const filteredForHeader = submissions.filter(
-    (s) => normalizeClassName(s.className) === normalizeClassName(userClassName)
+    (s) =>
+      normalizeClassName(s.className) === normalizeClassName(userClassName) &&
+      (s.practiceDate === todayStatsStr || isSubmittedToday(s.latestSubmittedAt, todayStatsStr))
   );
   const totalSubmissionsCount = filteredForHeader.length;
   const perfectCount = filteredForHeader.filter((s) => s.highestScore >= 10).length;
@@ -2099,7 +2147,7 @@ export default function App() {
         <div className="bg-amber-50 border-b border-amber-300 text-amber-950 px-4 py-2.5 text-xs sm:text-sm">
           <div className="w-full max-w-[98%] 2xl:max-w-[1900px] mx-auto flex flex-wrap items-center justify-between gap-2">
             <span className="font-bold">
-              ⚠️ CSDL đám mây Firebase miễn phí (Spark) đã đạt giới hạn lượt đọc/ghi trong ngày (50.000 lượt đọc/ngày). Máy học sinh vẫn chấm điểm bình thường nhưng đồng bộ đám mây sẽ tự động khôi phục vào ngày mai (hoặc khi nâng cấp gói Blaze trong Firebase Console).
+              ⚠️ CSDL Firebase miễn phí (50.000 lượt đọc/ngày) đã hết lượt tạm thời nên chưa thể đồng bộ nút Mở khóa sang máy học sinh qua Vercel. Firebase tự động cấp lại lượt vào 15:00 chiều (giờ Việt Nam). Để dạy và mở khóa ngay bây giờ, thầy/cô hãy chạy máy chủ phòng máy (<code className="bg-amber-200/70 px-1 rounded">npm start</code> trên máy GV) hoặc kết nối LAN qua nút CSDL trên thanh công cụ.
             </span>
             <a
               href="https://console.firebase.google.com/project/arcane-folio-c7c1c/firestore/databases/ai-studio-hthngchmimthchnh-2c05f1c4-5a7a-4961-8c86-055aff6e798f/data?openUpgradeDialog=true"
@@ -2136,12 +2184,18 @@ export default function App() {
             setHasExplicitMachine(true);
             try {
               localStorage.setItem('labgrade_machine_number', m);
+              localStorage.setItem('labgrade_machine_checkin_date', getTodayDateString());
             } catch {}
           }}
           studentLeader={studentLeader}
           onChangeStudentLeader={(l) => {
             setStudentLeader(l);
-            if (l.trim()) setHasExplicitMachine(true);
+            if (l.trim()) {
+              setHasExplicitMachine(true);
+              try {
+                localStorage.setItem('labgrade_machine_checkin_date', getTodayDateString());
+              } catch {}
+            }
           }}
           groupMembers={groupMembers}
           onChangeGroupMembers={setGroupMembers}
@@ -2175,12 +2229,18 @@ export default function App() {
           setHasExplicitMachine(true);
           try {
             localStorage.setItem('labgrade_machine_number', m);
+            localStorage.setItem('labgrade_machine_checkin_date', getTodayDateString());
           } catch {}
         }}
         studentLeader={studentLeader}
         onChangeStudentLeader={(l) => {
           setStudentLeader(l);
-          if (l.trim()) setHasExplicitMachine(true);
+          if (l.trim()) {
+            setHasExplicitMachine(true);
+            try {
+              localStorage.setItem('labgrade_machine_checkin_date', getTodayDateString());
+            } catch {}
+          }
           try {
             localStorage.setItem('labgrade_student_leader', l);
           } catch {}

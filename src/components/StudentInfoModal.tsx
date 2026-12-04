@@ -133,7 +133,7 @@ export const StudentInfoModal: React.FC<StudentInfoModalProps> = ({
     if (isOpen) {
       if (!wasOpenRef.current) {
         wasOpenRef.current = true;
-        if (onRefreshRoster) onRefreshRoster();
+        if (onRefreshRoster && roster.length === 0) onRefreshRoster();
         
         let initialGrade = selectedGrade || 'Lớp 6';
         let initialClass = className || '6A1';

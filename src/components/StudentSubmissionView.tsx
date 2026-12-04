@@ -33,6 +33,7 @@ import mammoth from 'mammoth';
 import JSZip from 'jszip';
 import { Assignment, Submission, SubmissionAttempt } from '../types';
 import { normalizeClassName } from '../data/classes';
+import { getTodayDateString, isSubmittedToday } from '../utils/storageManager';
 import {
   StitchGreeting,
   StitchLaptop,
@@ -117,11 +118,13 @@ export const StudentSubmissionView: React.FC<StudentSubmissionViewProps> = ({
   const productDropdownRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Tìm bài nộp của học sinh này cho đúng sản phẩm đang chọn (SP1, SP2...)
+  // Tìm bài nộp của học sinh này HÔM NAY cho đúng sản phẩm đang chọn (SP1, SP2... - không lấy nhầm bài ngày cũ)
+  const todayStr = getTodayDateString();
   const normUserClass = normalizeClassName(userClassName);
   const currentSubmission = mySubmissions.find(
     (s) =>
       s &&
+      (s.practiceDate === todayStr || isSubmittedToday(s.latestSubmittedAt, todayStr)) &&
       normalizeClassName(s.className) === normUserClass &&
       (s.assignmentId || '') === activeAssignmentId &&
       (s.machineNumber === machineNumber ||
@@ -184,9 +187,10 @@ export const StudentSubmissionView: React.FC<StudentSubmissionViewProps> = ({
     if (!prevAssignment) {
       return { isUnlocked: true, prevAssignment: null, prevScore: 0 };
     }
-    // Tìm điểm số cao nhất của bài trước đó cho học sinh này / máy này
+    // Tìm điểm số cao nhất của bài trước đó trong phiên thực hành HÔM NAY cho học sinh này / máy này
     const prevSubs = mySubmissions.filter((s) => {
       if (!s) return false;
+      if (s.practiceDate !== todayStr && !isSubmittedToday(s.latestSubmittedAt, todayStr)) return false;
       if (s.assignmentId !== prevAssignment.id) return false;
       if (normUserClass && normalizeClassName(s.className) !== normUserClass) return false;
       if (studentLeader && s.studentLeader.trim().toLowerCase() === studentLeader.trim().toLowerCase()) return true;

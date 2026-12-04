@@ -349,53 +349,35 @@ export function getLockedClasses(): string[] {
 }
 
 export function isClassAllowedToSubmit(className?: string): boolean {
-  if (!dbState.allowSubmission) return false;
-  if (!className) return dbState.allowSubmission;
-  const norm = className.trim().toUpperCase().replace(/^LỚP\s*|^LOP\s*/i, '');
+  const allowed = getAllowedClasses().map((c) => normalizeClassName(c));
+  if (!className) {
+    return dbState.allowSubmission || allowed.length > 0;
+  }
+  const norm = normalizeClassName(className);
 
   // 1. Nếu lớp nằm trong danh sách BỊ KHÓA -> Tuyệt đối không cho phép nộp bài!
-  const locked = getLockedClasses().map((c) => c.trim().toUpperCase().replace(/^LỚP\s*|^LOP\s*/i, ''));
+  const locked = getLockedClasses().map((c) => normalizeClassName(c));
   if (locked.includes(norm)) {
     return false;
   }
 
-  // 2. Nếu có danh sách lớp mở cụ thể -> Chỉ các lớp trong danh sách này mới được phép nộp
-  const allowed = getAllowedClasses().map((c) => c.trim().toUpperCase().replace(/^LỚP\s*|^LOP\s*/i, ''));
-  if (allowed.length > 0) {
-    return allowed.includes(norm);
+  // 2. Nếu lớp nằm trong danh sách được mở riêng (ngay cả khi đang khóa toàn trường) -> Cho phép nộp
+  if (allowed.includes(norm)) {
+    return true;
   }
 
-  // 3. Mặc định theo trạng thái chung phòng máy
+  // 3. Mặc định theo trạng thái chung toàn trường (Mở tất cả hoặc Khóa tất cả)
   return dbState.allowSubmission;
 }
 
-export function setAllowSubmission(allow: boolean, extraKnownClasses?: string[]): {
+export function setAllowSubmission(allow: boolean, _extraKnownClasses?: string[]): {
   allowSubmission: boolean;
   allowedClasses: string[];
   lockedClasses: string[];
 } {
   dbState.allowSubmission = allow;
-  if (!allow) {
-    // Khóa toàn bộ tất cả các lớp
-    dbState.allowedClasses = [];
-    const allLockedSet = new Set<string>();
-    SCHOOL_CLASSES.forEach((c) => allLockedSet.add(normalizeClassName(c)));
-    studentRosterState.forEach((s) => {
-      if (s?.className) allLockedSet.add(normalizeClassName(s.className));
-    });
-    dbState.submissions.forEach((s) => {
-      if (s?.className) allLockedSet.add(normalizeClassName(s.className));
-    });
-    Object.keys(gradebookState).forEach((c) => allLockedSet.add(normalizeClassName(c)));
-    (extraKnownClasses || []).forEach((c) => {
-      if (c) allLockedSet.add(normalizeClassName(c));
-    });
-    dbState.lockedClasses = Array.from(allLockedSet).filter(Boolean);
-  } else {
-    // Mở khóa lại toàn bộ tất cả các lớp
-    dbState.allowedClasses = [];
-    dbState.lockedClasses = [];
-  }
+  dbState.allowedClasses = [];
+  dbState.lockedClasses = [];
   flushDatabaseToDisk();
   return {
     allowSubmission: dbState.allowSubmission,
@@ -414,16 +396,20 @@ export function setClassSubmissionPermission(className: string, allow: boolean):
   let locked = getLockedClasses().map((c) => normalizeClassName(c));
 
   if (allow) {
-    // Mở khóa cho lớp này
-    if (!allowed.includes(norm)) {
-      allowed.push(norm);
-    }
     locked = locked.filter((c) => c !== norm);
-    dbState.allowSubmission = true;
+    if (!dbState.allowSubmission) {
+      // Đang ở chế độ Khóa Tất Cả -> chỉ mở riêng lớp này trong allowedClasses
+      if (!allowed.includes(norm)) {
+        allowed.push(norm);
+      }
+    } else {
+      // Đang ở chế độ Mở bình thường -> không thêm vào whitelist để không khóa nhầm các lớp khác
+      allowed = allowed.filter((c) => c !== norm);
+    }
   } else {
     // Khóa lớp này nhưng KHÔNG xóa bài nộp hay điểm số đã lưu vĩnh viễn của học sinh
     allowed = allowed.filter((c) => c !== norm);
-    if (!locked.includes(norm)) {
+    if (dbState.allowSubmission && !locked.includes(norm)) {
       locked.push(norm);
     }
   }

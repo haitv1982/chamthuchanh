@@ -198,7 +198,9 @@ async function testConnection() {
   try {
     await withTimeout(getDocFromServer(doc(db, 'test', 'connection')), 3500, null);
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
+    if (isQuotaError(error)) {
+      markCloudQuotaExhausted();
+    } else if (error instanceof Error && error.message.includes('the client is offline')) {
       console.warn('[Firebase Cloud] Trình duyệt đang offline hoặc chưa thể kết nối Firestore.');
     }
   }
@@ -211,7 +213,16 @@ try {
     db = dbId && dbId !== '(default)' ? getFirestore(app, dbId) : getFirestore(app);
     isInitialized = true;
     console.log('[Firebase Cloud] ✅ Khởi tạo kết nối Firestore Cloud thành công:', firebaseConfigJson.projectId);
-    testConnection();
+    let alreadyTested = false;
+    try {
+      alreadyTested = typeof sessionStorage !== 'undefined' && sessionStorage.getItem('labgrade_fb_tested') === '1';
+      if (!alreadyTested && typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem('labgrade_fb_tested', '1');
+      }
+    } catch {}
+    if (!alreadyTested) {
+      testConnection();
+    }
   }
 } catch (err) {
   console.warn('[Firebase Cloud] Không thể khởi tạo Firestore:', err);
@@ -355,15 +366,20 @@ export async function batchSaveSubmissionsToCloud(submissions: Submission[]): Pr
  */
 export async function fetchSubmissionsFromCloud(options?: {
   practiceDate?: string;
+  machineNumber?: string;
   maxLimit?: number;
 }): Promise<Submission[]> {
   if (!db || isCloudQuotaExhausted) return [];
   const maxLimit = options?.maxLimit ?? 150;
   const practiceDate = options?.practiceDate;
+  const machineNumber = options?.machineNumber;
   try {
     const subCol = collection(db, 'submissions');
     let snap;
-    if (practiceDate) {
+    if (machineNumber) {
+      const qMachine = query(subCol, where('machineNumber', '==', machineNumber), limit(maxLimit));
+      snap = await withTimeoutReject(getDocs(qMachine), 4500, 'fetchSubmissionsMachine');
+    } else if (practiceDate) {
       const qToday = query(subCol, where('practiceDate', '==', practiceDate), limit(maxLimit));
       snap = await withTimeoutReject(getDocs(qToday), 4500, 'fetchSubmissionsToday');
     } else {

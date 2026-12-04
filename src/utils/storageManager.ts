@@ -306,6 +306,27 @@ export function clearPendingSyncQueue(): void {
 }
 
 /**
+ * Loại bỏ các bài nộp tồn đọng từ những ngày trước để không bao giờ tự động đẩy/cộng dồn kết quả cũ sang ngày mới
+ */
+export function purgeStalePendingSyncQueue(todayStr: string = getTodayDateString()): Submission[] {
+  try {
+    const queue = getPendingSyncQueue();
+    if (queue.length === 0) return [];
+    const todayOnly = queue.filter(
+      (s) => s && (s.practiceDate === todayStr || isSubmittedToday(s.latestSubmittedAt, todayStr))
+    );
+    if (todayOnly.length === 0) {
+      localStorage.removeItem(STORAGE_KEY_PENDING_SYNC);
+    } else if (todayOnly.length !== queue.length) {
+      localStorage.setItem(STORAGE_KEY_PENDING_SYNC, JSON.stringify(todayOnly));
+    }
+    return todayOnly;
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Chuẩn hóa khóa học sinh an toàn cho cả Map JS và Firestore field path
  */
 export function normalizeGradebookStudentKey(fullName: string): string {

@@ -505,17 +505,18 @@ export const ProjectorLiveBoard: React.FC<ProjectorLiveBoardProps> = ({
   };
 
   const isClassAllowed = useMemo(() => {
-    if (!globalAllowSubmission || !allowSubmission) return false;
-    if (activeClassFilter === 'Tất cả') return globalAllowSubmission && allowSubmission;
+    if (activeClassFilter === 'Tất cả') {
+      return globalAllowSubmission || (Array.isArray(allowedClasses) && allowedClasses.length > 0);
+    }
     const norm = normalizeClassName(activeClassFilter);
     if (Array.isArray(lockedClasses) && lockedClasses.some((c) => normalizeClassName(c) === norm)) {
       return false;
     }
-    if (Array.isArray(allowedClasses) && allowedClasses.length > 0) {
-      return allowedClasses.some((c) => normalizeClassName(c) === norm);
+    if (Array.isArray(allowedClasses) && allowedClasses.some((c) => normalizeClassName(c) === norm)) {
+      return true;
     }
-    return globalAllowSubmission && allowSubmission;
-  }, [globalAllowSubmission, allowSubmission, activeClassFilter, allowedClasses, lockedClasses]);
+    return globalAllowSubmission;
+  }, [globalAllowSubmission, activeClassFilter, allowedClasses, lockedClasses]);
 
   const totalSubmitted = isClassAllowed ? submissionByMachine.size : 0;
   const avgScore = totalSubmitted > 0
