@@ -2,6 +2,7 @@ import express from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { scanAndGradeProduct } from './src/utils/productScanner';
@@ -103,11 +104,75 @@ setInterval(() => {
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
+// Bộ quản lý phiên xác thực Giáo viên (chống học sinh tự mở khóa/xóa dữ liệu qua API trên mạng LAN)
+const TEACHER_TOKENS_FILE = path.join(process.cwd(), 'data', 'teacher_sessions.json');
+const activeTeacherTokens = new Set<string>();
+
+try {
+  if (fs.existsSync(TEACHER_TOKENS_FILE)) {
+    const rawTokens = JSON.parse(fs.readFileSync(TEACHER_TOKENS_FILE, 'utf-8'));
+    if (Array.isArray(rawTokens)) {
+      rawTokens.slice(-30).forEach((t) => {
+        if (typeof t === 'string' && t.length >= 16) activeTeacherTokens.add(t);
+      });
+    }
+  }
+} catch {}
+
+function persistTeacherTokens() {
+  try {
+    const dir = path.dirname(TEACHER_TOKENS_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(TEACHER_TOKENS_FILE, JSON.stringify(Array.from(activeTeacherTokens).slice(-30)), 'utf-8');
+  } catch {}
+}
+
+function issueTeacherToken(): string {
+  const token = crypto.randomBytes(24).toString('hex');
+  activeTeacherTokens.add(token);
+  if (activeTeacherTokens.size > 40) {
+    const oldest = activeTeacherTokens.values().next().value;
+    if (oldest) activeTeacherTokens.delete(oldest);
+  }
+  persistTeacherTokens();
+  return token;
+}
+
+const MASTER_RECOVERY_KEYS = ['haic2langthanh', 'admin1234', 'c2langthanh', 'thcslangthanh'];
+
+function isTeacherRequestAuthorized(req: express.Request): boolean {
+  const headerToken = (req.header('X-Teacher-Token') || '').trim();
+  const authHeader = (req.header('Authorization') || '').trim();
+  const bearerToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+  const candidateToken = headerToken || bearerToken;
+  if (candidateToken && activeTeacherTokens.has(candidateToken)) {
+    return true;
+  }
+
+  const headerPin = (req.header('X-Teacher-Pin') || '').trim();
+  if (headerPin) {
+    if (MASTER_RECOVERY_KEYS.includes(headerPin.toLowerCase())) return true;
+    if (headerPin === getTeacherPin().trim()) return true;
+  }
+  return false;
+}
+
+function requireTeacherAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  if (!isTeacherRequestAuthorized(req)) {
+    return res.status(403).json({
+      success: false,
+      error: '⛔ Từ chối truy cập: Thao tác này yêu cầu xác thực mã PIN Giáo viên.',
+      requiresTeacherAuth: true,
+    });
+  }
+  next();
+}
+
 // Middleware CORS hỗ trợ liên thông từ GitHub Pages (haitv198.github.io), mạng LAN và các máy trạm học sinh
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
+  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Teacher-Token, X-Teacher-Pin');
   if (req.method === 'OPTIONS') {
     return res.sendStatus(204);
   }
@@ -628,7 +693,7 @@ app.get('/api/session-status', (req, res) => {
   });
 });
 
-app.post('/api/session-status', (req, res) => {
+app.post('/api/session-status', requireTeacherAuth, (req, res) => {
   const { allow, className, lockAll, allClasses } = req.body || {};
   if (typeof allow === 'boolean') {
     if (!lockAll && className && typeof className === 'string') {
@@ -667,22 +732,27 @@ app.post('/api/session-status', (req, res) => {
   res.status(400).json({ error: 'Dữ liệu không hợp lệ' });
 });
 
-// API: Xác thực mã PIN Giáo viên (Bảo vệ phía máy chủ, không để học sinh thấy mã PIN)
+// API: Xác thực mã PIN Giáo viên (Bảo vệ phía máy chủ, cấp token phiên Giáo viên)
 const handleVerifyTeacherPin = (req: express.Request, res: express.Response) => {
   const { pin } = req.body || {};
   if (!pin || typeof pin !== 'string') {
     return res.status(400).json({ success: false, error: 'Thiếu mã PIN' });
   }
-  const isMasterKey = ['haic2langthanh', 'admin1234', 'c2langthanh', 'thcslangthanh'].includes(pin.trim().toLowerCase());
+  const isMasterKey = MASTER_RECOVERY_KEYS.includes(pin.trim().toLowerCase());
   if (isMasterKey) {
-    return res.json({ success: true, isMasterAccess: true, message: 'Đã mở quyền Giáo viên bằng mã cứu hộ' });
+    const teacherToken = issueTeacherToken();
+    return res.json({ success: true, isMasterAccess: true, teacherToken, message: 'Đã mở quyền Giáo viên bằng mã cứu hộ' });
   }
   const currentPin = getTeacherPin();
   if (pin.trim() === '1234' && currentPin.trim() !== '1234') {
     return res.status(401).json({ success: false, error: 'Mã PIN không chính xác! Mã mặc định 1234 đã bị vô hiệu hóa do Giáo viên đã đổi mã PIN mới.' });
   }
   const isValid = pin.trim() === currentPin.trim();
-  res.json({ success: isValid, error: isValid ? undefined : 'Mã PIN giáo viên không chính xác' });
+  if (isValid) {
+    const teacherToken = issueTeacherToken();
+    return res.json({ success: true, teacherToken });
+  }
+  res.json({ success: false, error: 'Mã PIN giáo viên không chính xác' });
 };
 
 app.post('/api/verify-pin', handleVerifyTeacherPin);
@@ -691,7 +761,7 @@ app.post('/api/teacher/verify-pin', handleVerifyTeacherPin);
 // API: Đổi mã PIN Giáo viên
 app.post('/api/change-pin', (req, res) => {
   const { currentPin, newPin, masterKey } = req.body;
-  const isMaster = masterKey && ['haic2langthanh', 'admin1234', 'c2langthanh', 'thcslangthanh'].includes(String(masterKey).trim().toLowerCase());
+  const isMaster = masterKey && MASTER_RECOVERY_KEYS.includes(String(masterKey).trim().toLowerCase());
   const currentSavedPin = getTeacherPin();
   if (!isMaster && (!currentPin || typeof currentPin !== 'string' || currentPin.trim() !== currentSavedPin.trim())) {
     return res.status(401).json({ success: false, error: 'Mã PIN hiện tại không chính xác' });
@@ -700,13 +770,14 @@ app.post('/api/change-pin', (req, res) => {
     return res.status(400).json({ success: false, error: 'Mã PIN mới phải có tối thiểu 4 ký tự' });
   }
   setTeacherPin(newPin.trim());
+  const teacherToken = issueTeacherToken();
   console.log('[LabGrade CSDL] Giáo viên đã đổi mã PIN mới thành công trên CSDL máy chủ.');
   broadcastRealtimeEvent({
     type: 'TEACHER_PIN_CHANGED',
     newPin: newPin.trim(),
     timestamp: new Date().toISOString(),
   });
-  res.json({ success: true, message: 'Đổi mã PIN thành công' });
+  res.json({ success: true, teacherToken, message: 'Đổi mã PIN thành công' });
 });
 
 // API: Kiểm tra trạng thái Gemini AI
@@ -796,6 +867,13 @@ app.post('/api/submissions', (req, res) => {
 // API: Đồng bộ hàng loạt bài nộp vào CSDL (bảo vệ khi mạng chập chờn)
 app.post('/api/submissions/sync-batch', (req, res) => {
   const isTeacherSync = req.body && req.body.isTeacherSync === true;
+  if (isTeacherSync && !isTeacherRequestAuthorized(req)) {
+    return res.status(403).json({
+      success: false,
+      error: '⛔ Thao tác đồng bộ hàng loạt của Giáo viên yêu cầu xác thực mã PIN.',
+      requiresTeacherAuth: true,
+    });
+  }
   if (!getAllowSubmission() && !isTeacherSync) {
     return res.status(403).json({
       error: '🔒 Giáo viên hiện đang KHÓA nhận bài nộp phòng thực hành. Không thể đồng bộ bài nộp lúc này.',
@@ -831,11 +909,11 @@ const handleDeleteSubmissions = (req: express.Request, res: express.Response) =>
   res.json({ success: true, count: remaining, submissions: getAllSubmissions() });
 };
 
-app.delete('/api/submissions', handleDeleteSubmissions);
-app.post('/api/submissions/delete', handleDeleteSubmissions);
+app.delete('/api/submissions', requireTeacherAuth, handleDeleteSubmissions);
+app.post('/api/submissions/delete', requireTeacherAuth, handleDeleteSubmissions);
 
 // API: Xóa sạch toàn bộ kết quả thực hành ảo và cũ khỏi CSDL máy chủ
-app.post('/api/submissions/clear', (_req, res) => {
+app.post('/api/submissions/clear', requireTeacherAuth, (_req, res) => {
   const remaining = deleteSubmissions(); // xóa sạch 100%
   broadcastRealtimeEvent({
     type: 'SUBMISSIONS_CLEARED',
@@ -874,7 +952,7 @@ app.get('/api/gradebooks', (req, res) => {
   });
 });
 
-app.post('/api/gradebooks/sync', (req, res) => {
+app.post('/api/gradebooks/sync', requireTeacherAuth, (req, res) => {
   const incoming = req.body?.gradebooks;
   if (!incoming || (typeof incoming !== 'object' && !Array.isArray(incoming))) {
     return res.status(400).json({ error: 'Thiếu dữ liệu gradebooks' });
@@ -903,8 +981,8 @@ const handleDeleteGradebooks = (req: express.Request, res: express.Response) => 
   res.json({ success: true, gradebooks: remaining });
 };
 
-app.delete('/api/gradebooks', handleDeleteGradebooks);
-app.post('/api/gradebooks/delete', handleDeleteGradebooks);
+app.delete('/api/gradebooks', requireTeacherAuth, handleDeleteGradebooks);
+app.post('/api/gradebooks/delete', requireTeacherAuth, handleDeleteGradebooks);
 
 // API: Lấy danh sách học sinh các lớp (tải lên từ Excel)
 app.get('/api/student-roster', (_req, res) => {
@@ -913,7 +991,7 @@ app.get('/api/student-roster', (_req, res) => {
 });
 
 // API: Cập nhật danh sách học sinh từ Excel (Giáo viên tải lên)
-app.post('/api/student-roster', (req, res) => {
+app.post('/api/student-roster', requireTeacherAuth, (req, res) => {
   const { students, mode = 'replace' } = req.body;
   if (!Array.isArray(students)) {
     return res.status(400).json({ error: 'Dữ liệu không phải là danh sách học sinh' });
@@ -945,11 +1023,11 @@ const handleDeleteRoster = (req: express.Request, res: express.Response) => {
   res.json(result);
 };
 
-app.delete('/api/student-roster', handleDeleteRoster);
-app.post('/api/student-roster/delete', handleDeleteRoster);
+app.delete('/api/student-roster', requireTeacherAuth, handleDeleteRoster);
+app.post('/api/student-roster/delete', requireTeacherAuth, handleDeleteRoster);
 
 // API: Đổi tên lớp học sinh nhanh chóng (ví dụ khắc phục khi nạp nhầm 6B2 thay vì 6A2)
-app.post('/api/student-roster/rename', (req, res) => {
+app.post('/api/student-roster/rename', requireTeacherAuth, (req, res) => {
   const { oldClassName, newClassName } = req.body || {};
   if (!oldClassName || !newClassName) {
     return res.status(400).json({ error: 'Thiếu tên lớp cũ hoặc tên lớp mới' });

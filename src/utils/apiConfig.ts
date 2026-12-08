@@ -11,6 +11,7 @@
 export const DEFAULT_CLOUD_BACKEND_URL = '';
 
 export const STORAGE_KEY_SERVER_URL = 'labgrade_custom_server_url_v1';
+export const STORAGE_KEY_TEACHER_TOKEN = 'labgrade_teacher_token_v1';
 
 /**
  * Xác định xem trang web hiện tại có đang chạy trên môi trường tĩnh không có backend riêng
@@ -100,6 +101,12 @@ export async function apiFetch(path: string, init?: RequestInit, timeoutMs?: num
     if (!headers.has('Content-Type') && init?.method && ['POST', 'PUT', 'PATCH'].includes(init.method.toUpperCase())) {
       headers.set('Content-Type', 'application/json');
     }
+    try {
+      const teacherToken = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY_TEACHER_TOKEN) : null;
+      if (teacherToken && !headers.has('X-Teacher-Token')) {
+        headers.set('X-Teacher-Token', teacherToken);
+      }
+    } catch {}
 
     const response = await fetch(fullUrl, {
       ...init,

@@ -21,12 +21,14 @@ import {
 } from 'lucide-react';
 import { Submission, Assignment, StudentRecord } from '../types';
 import { SCHOOL_CLASSES, normalizeClassName } from '../data/classes';
-import { apiFetch, isBackendConfigured } from '../utils/apiConfig';
+import { apiFetch, isBackendConfigured, STORAGE_KEY_TEACHER_TOKEN } from '../utils/apiConfig';
 import { realtimeSync } from '../utils/realtimeSync';
 import { playPlagiarismWarningSound } from '../utils/antiPlagiarism';
 import {
   isFirebaseReady,
   fetchSettingsFromCloud,
+  getCachedCloudSettings,
+  hasLiveCloudSettings,
   subscribeToSubmissionsCloud,
   subscribeToPresenceCloud,
   PRESENCE_CLOUD_TTL_MS,
@@ -362,7 +364,10 @@ export const ProjectorLiveBoard: React.FC<ProjectorLiveBoardProps> = ({
         let expectedPin = localStorage.getItem('labgrade_teacher_pin_v1') || localStorage.getItem('labgrade_teacher_pin') || 'A123@';
         if (isFirebaseReady) {
           try {
-            const cloudSettings = await fetchSettingsFromCloud();
+            const cached = getCachedCloudSettings();
+            const cloudSettings = (hasLiveCloudSettings() && cached?.teacherPin)
+              ? cached
+              : await fetchSettingsFromCloud();
             if (cloudSettings?.teacherPin) {
               expectedPin = cloudSettings.teacherPin.trim();
             }
@@ -387,6 +392,11 @@ export const ProjectorLiveBoard: React.FC<ProjectorLiveBoardProps> = ({
               if (!vData.success) {
                 setPinErrorMsg(vData.error || 'Mã PIN Giáo viên không chính xác!');
                 return;
+              }
+              if (vData.teacherToken) {
+                try {
+                  localStorage.setItem(STORAGE_KEY_TEACHER_TOKEN, vData.teacherToken);
+                } catch {}
               }
             } else {
               if (teacherPinInput.trim() !== expectedPin.trim()) {

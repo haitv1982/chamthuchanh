@@ -58,6 +58,8 @@ import {
   fetchPresenceFromCloud,
   subscribeToPresenceCloud,
   subscribeQuotaStatus,
+  hasLiveCloudSettings,
+  resetCloudQuotaStatus,
   PRESENCE_CLOUD_TTL_MS,
 } from './services/firebase';
 
@@ -634,6 +636,12 @@ export default function App() {
 
       unsubCloudSettings = subscribeToSettingsCloud(
         (cloudSettings) => {
+          if (typeof cloudSettings.lockVersion === 'number') {
+            if (cloudSettings.lockVersion < lastAppliedLockVersionRef.current) {
+              return;
+            }
+            lastAppliedLockVersionRef.current = cloudSettings.lockVersion;
+          }
           if (typeof cloudSettings.allowSubmission === 'boolean') {
             setAllowSubmission(cloudSettings.allowSubmission);
             try {
@@ -652,11 +660,25 @@ export default function App() {
               localStorage.setItem('labgrade_locked_classes', JSON.stringify(cloudSettings.lockedClasses));
             } catch {}
           }
+          if (typeof cloudSettings.rosterVersion === 'string' && cloudSettings.rosterVersion) {
+            try {
+              const prevVer = localStorage.getItem('labgrade_roster_version') || '';
+              if (prevVer !== cloudSettings.rosterVersion) {
+                localStorage.setItem('labgrade_roster_version', cloudSettings.rosterVersion);
+                const roleNow = localStorage.getItem('labgrade_user_role') === 'teacher';
+                if (!roleNow) {
+                  fetchRosterLatest();
+                }
+              }
+            } catch {}
+          }
           if (typeof cloudSettings.teacherPin === 'string' && cloudSettings.teacherPin.trim()) {
             const pin = cloudSettings.teacherPin.trim();
             try {
-              localStorage.setItem('labgrade_teacher_pin_v1', pin);
-              localStorage.setItem('labgrade_teacher_pin', pin);
+              if (localStorage.getItem('labgrade_user_role') === 'teacher') {
+                localStorage.setItem('labgrade_teacher_pin_v1', pin);
+                localStorage.setItem('labgrade_teacher_pin', pin);
+              }
               window.dispatchEvent(new CustomEvent('labgrade_pin_synced', { detail: pin }));
             } catch {}
           }
@@ -665,8 +687,8 @@ export default function App() {
       );
     }
 
-    // 4. Nếu có backend (Render/LAN), nạp Bảng Tổng Hợp Điểm Vĩnh Viễn 1 lần cho server khi khởi động
-    if (isFirebaseReady && isBackendConfigured()) {
+    // 4. Nếu có backend (Render/LAN) và đang ở máy Giáo viên, nạp Bảng Tổng Hợp Điểm Vĩnh Viễn 1 lần cho server khi khởi động
+    if (isFirebaseReady && isBackendConfigured() && localStorage.getItem('labgrade_user_role') === 'teacher') {
       fetchAllGradebooksFromCloud().then((cloudGbs) => {
         if (cloudGbs && Object.keys(cloudGbs).length > 0) {
           const merged = mergeGradebooksClient(gradebooksRef.current, cloudGbs);
@@ -697,17 +719,24 @@ export default function App() {
     };
   }, []);
 
-  // Máy học sinh CHỈ tải bài nộp HÔM NAY của đúng số máy mình khi lớp ĐÃ ĐƯỢC MỞ KHÓA và học sinh ĐÃ ĐIỂM DANH hôm nay
+  // Máy học sinh CHỈ tải bài nộp HÔM NAY của đúng số máy mình khi chưa có trong bộ nhớ đệm, lớp ĐÃ MỞ KHÓA và học sinh ĐÃ ĐIỂM DANH
   const fetchedTodayStudentCloudRef = React.useRef<boolean>(false);
+  const isCurrentClassActiveForStudent = isClassSubmissionAllowed(userClassName);
   useEffect(() => {
     if (!isFirebaseReady || isBackendConfigured() || isTeacherRole) return;
-    const isClassActive = isClassSubmissionAllowed(userClassName);
     const isStudentCheckedInToday = hasExplicitMachine || studentLeader.trim().length > 0;
-    if (!isClassActive || !isStudentCheckedInToday || fetchedTodayStudentCloudRef.current) return;
+    if (!isCurrentClassActiveForStudent || !isStudentCheckedInToday || fetchedTodayStudentCloudRef.current) return;
 
-    fetchedTodayStudentCloudRef.current = true;
     const todayStr = getTodayDateString();
-    fetchSubmissionsFromCloud({ practiceDate: todayStr, maxLimit: 40 })
+    const hasCachedOwnToday = submissions.some(
+      (s) =>
+        s.machineNumber === machineNumber &&
+        (s.practiceDate === todayStr || isSubmittedToday(s.latestSubmittedAt, todayStr))
+    );
+    fetchedTodayStudentCloudRef.current = true;
+    if (hasCachedOwnToday) return;
+
+    fetchSubmissionsFromCloud({ machineNumber, practiceDate: todayStr, maxLimit: 6 })
       .then((cloudSubs) => {
         if (Array.isArray(cloudSubs) && cloudSubs.length > 0) {
           const ownMachineSubs = cloudSubs.filter((s) => s.machineNumber === machineNumber);
@@ -724,19 +753,38 @@ export default function App() {
         }
       })
       .catch(() => {});
-  }, [isTeacherRole, userClassName, allowSubmission, allowedClasses, lockedClasses, hasExplicitMachine, studentLeader, machineNumber]);
+  }, [isTeacherRole, isCurrentClassActiveForStudent, hasExplicitMachine, studentLeader, machineNumber]);
 
-  // Chỉ lắng nghe luồng bài nộp, Bảng điểm tổng hợp & trạng thái Online/Offline Cloud ở chế độ Giáo viên khi CÓ LỚP ĐANG MỞ hoặc Giáo viên đang xem Bảng điểm/Máy chiếu
+  // Chỉ lắng nghe luồng bài nộp, Bảng điểm tổng hợp & trạng thái Online/Offline Cloud ở chế độ Giáo viên.
+  // Dùng biến boolean ổn định để KHÔNG hủy & tạo lại listener Firestore mỗi khi khóa/mở từng lớp hay đóng/mở Máy chiếu.
+  const hasFetchedGradebooksSessionRef = React.useRef<boolean>(false);
+  const lastAppliedLockVersionRef = React.useRef<number>(0);
+  const shouldRunTeacherCloudSync =
+    isFirebaseReady &&
+    !isBackendConfigured() &&
+    isTeacherRole &&
+    (allowSubmission || allowedClasses.length > 0 || isProjectorOpen || isClassResultsOpen);
+
   useEffect(() => {
-    const hasActiveSession = allowSubmission || allowedClasses.length > 0 || isProjectorOpen || isClassResultsOpen;
-    if (!isFirebaseReady || isBackendConfigured() || !isTeacherRole || !hasActiveSession) return;
+    if (!isTeacherRole) {
+      hasFetchedGradebooksSessionRef.current = false;
+    }
+  }, [isTeacherRole]);
 
-    // Giáo viên tải Bảng Điểm Tổng Hợp Vĩnh Viễn (~13 doc) 1 lần khi phiên thực hành/bảng điểm hoạt động
-    fetchAllGradebooksFromCloud().then((cloudGbs) => {
-      if (cloudGbs && Object.keys(cloudGbs).length > 0) {
-        setPermanentGradebooks((prev) => mergeGradebooksClient(prev, cloudGbs));
-      }
-    }).catch(() => {});
+  useEffect(() => {
+    if (!shouldRunTeacherCloudSync) return;
+
+    // Giáo viên chỉ tải Bảng Điểm Tổng Hợp Vĩnh Viễn (~13 doc) 1 lần mỗi phiên làm việc (tránh đọc lại mỗi lần khóa/mở lớp)
+    if (!hasFetchedGradebooksSessionRef.current) {
+      hasFetchedGradebooksSessionRef.current = true;
+      fetchAllGradebooksFromCloud().then((cloudGbs) => {
+        if (cloudGbs && Object.keys(cloudGbs).length > 0) {
+          setPermanentGradebooks((prev) => mergeGradebooksClient(prev, cloudGbs));
+        }
+      }).catch(() => {
+        hasFetchedGradebooksSessionRef.current = false;
+      });
+    }
 
     const unsubCloudSubs = subscribeToSubmissionsCloud(
       (cloudSubs) => {
@@ -796,7 +844,7 @@ export default function App() {
       if (unsubCloudPresence) unsubCloudPresence();
       clearInterval(prunePresenceTimer);
     };
-  }, [isTeacherRole, allowSubmission, allowedClasses, isProjectorOpen, isClassResultsOpen]);
+  }, [shouldRunTeacherCloudSync]);
 
   // Trạng thái Cơ sở dữ liệu phòng máy (CSDL Lưu trữ thời gian thực)
   const [dbStatus, setDbStatus] = useState<{
@@ -892,8 +940,7 @@ export default function App() {
     // CHẾ ĐỘ 2: Hosting tĩnh Vercel + Cloud Firestore (Không cần Render backend)
     if (!isFirebaseReady) return;
 
-    const isClassActiveForStudent = isClassSubmissionAllowed(userClassName);
-    if (isTeacherRole || !activeMachine || !isClassActiveForStudent) {
+    if (isTeacherRole || !activeMachine || !isCurrentClassActiveForStudent) {
       // Nếu chuyển sang Giáo Viên hoặc lớp ĐANG KHÓA (chưa cho học sinh thực hành) -> không gửi nhịp tim đám mây
       if (hasExplicitMachine && machineNumber) {
         const docId = buildPresenceDocId(clientId, userClassName, machineNumber);
@@ -935,7 +982,7 @@ export default function App() {
       window.removeEventListener('beforeunload', handleCloudOffline);
       markPresenceOfflineBeaconCloud(presenceDocId);
     };
-  }, [isTeacherRole, hasExplicitMachine, machineNumber, userClassName, studentLeader, allowSubmission, allowedClasses, lockedClasses]);
+  }, [isTeacherRole, hasExplicitMachine, machineNumber, userClassName, studentLeader, isCurrentClassActiveForStudent]);
 
   // Fetch session status & sync submissions with network timeout protection
   const refreshSubmissionsAndStatus = async () => {
@@ -1332,6 +1379,15 @@ export default function App() {
       }
     }
 
+    // Chống ghi lặp lại lên Firebase nếu trạng thái không hề thay đổi
+    const isUnchanged =
+      JSON.stringify(nextAllowed) === JSON.stringify(allowedClasses) &&
+      JSON.stringify(nextLocked) === JSON.stringify(lockedClasses);
+    if (isUnchanged) {
+      return;
+    }
+
+    lastAppliedLockVersionRef.current = Date.now();
     setAllowedClasses(nextAllowed);
     setLockedClasses(nextLocked);
     try {
@@ -1386,6 +1442,15 @@ export default function App() {
     const nextAllowed: string[] = [];
     const nextLocked: string[] = [];
 
+    if (
+      allow === allowSubmission &&
+      allowedClasses.length === 0 &&
+      lockedClasses.length === 0
+    ) {
+      return;
+    }
+
+    lastAppliedLockVersionRef.current = Date.now();
     setAllowSubmission(allow);
     setAllowedClasses(nextAllowed);
     setLockedClasses(nextLocked);
@@ -1487,6 +1552,9 @@ export default function App() {
     if (isFirebaseReady && updatedRoster.length > 0) {
       try {
         await saveRosterToCloud(updatedRoster);
+        const rosterVer = String(Date.now());
+        try { localStorage.setItem('labgrade_roster_version', rosterVer); } catch {}
+        await saveSettingsToCloud({ rosterVersion: rosterVer });
         console.log(`[Firebase Cloud] ✅ Đã lưu và đồng bộ thành công ${updatedRoster.length} học sinh lên Cloud Firestore!`);
       } catch (cloudErr) {
         console.warn('[Firebase Cloud] Lỗi lưu danh sách học sinh lên cloud:', cloudErr);
@@ -1539,6 +1607,9 @@ export default function App() {
     if (isFirebaseReady) {
       try {
         await saveRosterToCloud(next);
+        const rosterVer = String(Date.now());
+        try { localStorage.setItem('labgrade_roster_version', rosterVer); } catch {}
+        await saveSettingsToCloud({ rosterVersion: rosterVer });
       } catch {}
     }
 
@@ -1583,6 +1654,9 @@ export default function App() {
     if (isFirebaseReady) {
       try {
         await saveRosterToCloud(next);
+        const rosterVer = String(Date.now());
+        try { localStorage.setItem('labgrade_roster_version', rosterVer); } catch {}
+        await saveSettingsToCloud({ rosterVersion: rosterVer });
       } catch {}
     }
 
@@ -1692,7 +1766,7 @@ export default function App() {
           throw checkErr;
         }
       }
-    } else if (isFirebaseReady) {
+    } else if (isFirebaseReady && !hasLiveCloudSettings()) {
       try {
         const cloudSettings = await Promise.race([
           fetchSettingsFromCloud(),
@@ -2130,7 +2204,14 @@ export default function App() {
         totalSubmissions={totalSubmissionsCount}
         perfectSubmissions={perfectCount}
         isTeacher={isTeacherRole}
-        onToggleRole={() => setIsTeacherRole(!isTeacherRole)}
+        onToggleRole={() => {
+          if (isTeacherRole) {
+            try {
+              localStorage.removeItem('labgrade_teacher_token_v1');
+            } catch {}
+          }
+          setIsTeacherRole(!isTeacherRole);
+        }}
         allowSubmission={isClassSubmissionAllowed(userClassName)}
         globalAllowSubmission={allowSubmission}
         onToggleSubmissionPermission={handleToggleSubmissionPermission}
@@ -2147,16 +2228,28 @@ export default function App() {
         <div className="bg-amber-50 border-b border-amber-300 text-amber-950 px-4 py-2.5 text-xs sm:text-sm">
           <div className="w-full max-w-[98%] 2xl:max-w-[1900px] mx-auto flex flex-wrap items-center justify-between gap-2">
             <span className="font-bold">
-              ⚠️ CSDL Firebase miễn phí (50.000 lượt đọc/ngày) đã hết lượt tạm thời nên chưa thể đồng bộ nút Mở khóa sang máy học sinh qua Vercel. Firebase tự động cấp lại lượt vào 15:00 chiều (giờ Việt Nam). Để dạy và mở khóa ngay bây giờ, thầy/cô hãy chạy máy chủ phòng máy (<code className="bg-amber-200/70 px-1 rounded">npm start</code> trên máy GV) hoặc kết nối LAN qua nút CSDL trên thanh công cụ.
+              ⚠️ CSDL Firebase miễn phí (50.000 lượt đọc/ngày) đã hết lượt tạm thời nên chưa thể đồng bộ nút Mở khóa sang máy học sinh qua Vercel. Firebase tự động cấp lại lượt vào 15:00 chiều (giờ Việt Nam). Để dạy và mở khóa ngay bây giờ, thầy/cô có thể bật máy chủ nội bộ LAN (<code className="bg-amber-200/70 px-1 rounded">npm start</code> trên máy GV và cho học sinh vào thẳng <code className="bg-amber-200/70 px-1 rounded">http://&lt;IP-máy-GV&gt;:3000</code>).
             </span>
-            <a
-              href="https://console.firebase.google.com/project/arcane-folio-c7c1c/firestore/databases/ai-studio-hthngchmimthchnh-2c05f1c4-5a7a-4961-8c86-055aff6e798f/data?openUpgradeDialog=true"
-              target="_blank"
-              rel="noreferrer"
-              className="px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg text-xs shrink-0 transition"
-            >
-              Kiểm tra hạn ngạch Firebase
-            </a>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  resetCloudQuotaStatus();
+                  refreshSubmissionsAndStatus();
+                }}
+                className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-xs transition cursor-pointer"
+              >
+                Thử đồng bộ lại
+              </button>
+              <a
+                href="https://console.firebase.google.com/project/arcane-folio-c7c1c/firestore/databases/ai-studio-hthngchmimthchnh-2c05f1c4-5a7a-4961-8c86-055aff6e798f/data?openUpgradeDialog=true"
+                target="_blank"
+                rel="noreferrer"
+                className="px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg text-xs transition"
+              >
+                Kiểm tra hạn ngạch Firebase
+              </a>
+            </div>
           </div>
         </div>
       )}

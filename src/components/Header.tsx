@@ -40,12 +40,15 @@ import {
   DEFAULT_CLOUD_BACKEND_URL,
   isStaticHosting,
   isBackendConfigured,
+  STORAGE_KEY_TEACHER_TOKEN,
 } from '../utils/apiConfig';
 import { realtimeSync } from '../utils/realtimeSync';
 import {
   isFirebaseReady,
   saveSettingsToCloud,
   fetchSettingsFromCloud,
+  getCachedCloudSettings,
+  hasLiveCloudSettings,
 } from '../services/firebase';
 
 const STORAGE_KEY_TEACHER_PIN = 'labgrade_teacher_pin_v1';
@@ -247,20 +250,21 @@ export const Header: React.FC<HeaderProps> = ({
       return;
     }
 
-    // 1. Kiểm tra trực tiếp với Firebase Cloud Firestore qua REST API để luôn có mã PIN chuẩn xác nhất
+    // 1. Đọc mã PIN từ snapshot thời gian thực đang có (chỉ gọi server nếu chưa có cache)
     let authoritativePin = (teacherPin && teacherPin !== '1234') ? teacherPin : (localStorage.getItem(STORAGE_KEY_TEACHER_PIN) || localStorage.getItem('labgrade_teacher_pin') || 'A123@');
-    try {
-      const cloudSettings = await fetchSettingsFromCloud();
-      if (cloudSettings && typeof cloudSettings.teacherPin === 'string' && cloudSettings.teacherPin.trim()) {
-        authoritativePin = cloudSettings.teacherPin.trim();
-        setTeacherPin(authoritativePin);
-        try {
-          localStorage.setItem(STORAGE_KEY_TEACHER_PIN, authoritativePin);
-          localStorage.setItem('labgrade_teacher_pin', authoritativePin);
-        } catch {}
+    if (isFirebaseReady) {
+      try {
+        const cached = getCachedCloudSettings();
+        const cloudSettings = (hasLiveCloudSettings() && cached?.teacherPin)
+          ? cached
+          : await fetchSettingsFromCloud();
+        if (cloudSettings && typeof cloudSettings.teacherPin === 'string' && cloudSettings.teacherPin.trim()) {
+          authoritativePin = cloudSettings.teacherPin.trim();
+          setTeacherPin(authoritativePin);
+        }
+      } catch (cloudErr) {
+        console.warn('[Firebase Cloud] Lỗi tải mã PIN xác thực:', cloudErr);
       }
-    } catch (cloudErr) {
-      console.warn('[Firebase Cloud] Lỗi tải mã PIN xác thực:', cloudErr);
     }
 
     // NẾU GIÁO VIÊN ĐÃ ĐỔI MÃ PIN: TUYỆT ĐỐI KHÔNG CHẤP NHẬN MÃ 1234 NỮA TRÊN MỌI MÁY
@@ -287,6 +291,9 @@ export const Header: React.FC<HeaderProps> = ({
             try {
               localStorage.setItem(STORAGE_KEY_TEACHER_PIN, entered);
               localStorage.setItem('labgrade_teacher_pin', entered);
+              if (data.teacherToken) {
+                localStorage.setItem(STORAGE_KEY_TEACHER_TOKEN, data.teacherToken);
+              }
             } catch {}
             setIsPinModalOpen(false);
             setPinInput('');
@@ -379,11 +386,14 @@ export const Header: React.FC<HeaderProps> = ({
       return;
     }
 
-    // Xác định mã PIN hiện tại để đối chiếu trước khi cho phép đổi
+    // Xác định mã PIN hiện tại để đối chiếu trước khi cho phép đổi (ưu tiên cache từ snapshot thời gian thực)
     let expectedCurrentPin = teacherPin.trim();
     if (isFirebaseReady) {
       try {
-        const cloudSettings = await fetchSettingsFromCloud();
+        const cached = getCachedCloudSettings();
+        const cloudSettings = (hasLiveCloudSettings() && cached?.teacherPin)
+          ? cached
+          : await fetchSettingsFromCloud();
         if (cloudSettings?.teacherPin) {
           expectedCurrentPin = cloudSettings.teacherPin.trim();
         }
@@ -409,6 +419,11 @@ export const Header: React.FC<HeaderProps> = ({
         const data = cType.includes('application/json') ? await res.json().catch(() => ({})) : {};
         if (res.ok && data.success) {
           syncedToBackend = true;
+          if (data.teacherToken) {
+            try {
+              localStorage.setItem(STORAGE_KEY_TEACHER_TOKEN, data.teacherToken);
+            } catch {}
+          }
         } else if (res.status === 401 || (data.error && data.error.includes('hiện tại'))) {
           setChangePinError(data.error || 'Mã PIN hiện tại không chính xác!');
           return;
@@ -1150,7 +1165,7 @@ export const Header: React.FC<HeaderProps> = ({
               </div>
               <p className="text-[11px] text-slate-500 leading-relaxed">
                 {isStaticHosting() ? (
-                  <>Đang mở trên trang web tĩnh. Để liên thông với máy giáo viên, hãy nhập địa chỉ IP máy giáo viên (vd <code className="bg-slate-100 px-1 rounded">http://192.168.1.15:3000</code>) hoặc URL máy chủ Web động.</>
+                  <>Đang mở qua trang web từ xa (HTTPS Vercel). Lưu ý: trình duyệt không cho phép trang HTTPS Vercel kết nối trực tiếp vào địa chỉ HTTP nội bộ (<code className="bg-slate-100 px-1 rounded">http://192.168...</code>). Để dùng chế độ LAN dự phòng, thầy/cô mở thẳng link <code className="bg-slate-100 px-1 rounded">http://&lt;IP-máy-GV&gt;:3000</code> trên trình duyệt máy học sinh.</>
                 ) : (
                   <>Hệ thống đang chạy trực tiếp trên máy chủ phòng máy. Các máy con cùng mạng chỉ cần vào URL mạng LAN ở khung phía trên.</>
                 )}
@@ -1191,14 +1206,14 @@ export const Header: React.FC<HeaderProps> = ({
             <div className="p-3 bg-slate-50 border border-slate-200 rounded-2xl text-[11px] text-slate-700 space-y-1.5">
               <p className="font-bold flex items-center gap-1 text-slate-900">
                 <Sparkles className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                <span>2 Cách triển khai mượt mà, không lo hết băng thông tính phí:</span>
+                <span>2 Chế độ vận hành tách biệt (Từ xa vs Mạng LAN Dự phòng):</span>
               </p>
               <ul className="list-disc pl-4 space-y-1 text-slate-600 leading-relaxed">
                 <li>
-                  <strong>Cách 1 (Vercel + Firebase Cloud - 100 GB/tháng miễn phí):</strong> Đưa mã nguồn lên Vercel bình thường, để trống ô URL máy chủ ở trên. Mọi dữ liệu điểm SP1, SP2..., khóa/mở lớp, bài nộp, và trạng thái Online/Offline từng máy đều tự đồng bộ tức thời qua Firebase Cloud mà không tốn tiền thuê Render!
+                  <strong>Chế độ Từ xa (Vercel + Firebase Cloud - Miễn phí):</strong> Dùng cho link <code className="bg-slate-200 px-1 rounded">https://chamthuchanh.vercel.app</code> (để trống ô URL máy chủ ở trên). Mọi thao tác Mở/Khóa lớp, bảng điểm SP1, SP2... và trạng thái Online/Offline đồng bộ qua Cloud Firestore với bộ nhớ đệm tiết kiệm tối đa lượt đọc.
                 </li>
                 <li>
-                  <strong>Cách 2 (Mạng nội bộ LAN phòng máy - 0 tốn băng thông Internet):</strong> Chạy lệnh <code className="bg-slate-200 px-1 rounded">npm start</code> trên máy giáo viên. Các máy học sinh truy cập IP phòng máy (<code className="bg-slate-200 px-1 rounded">http://192.168.1.X:3000</code>), tốc độ mili-giây kể cả khi mất mạng Internet.
+                  <strong>Chế độ LAN Nội bộ (Dự phòng khi hết hạn mức Firebase hoặc mất Internet):</strong> Chạy <code className="bg-slate-200 px-1 rounded">npm start</code> (hoặc file <code className="bg-slate-200 px-1 rounded">CHAY_PHONG_MAY_LAN.bat</code>) trên máy giáo viên. Cả máy giáo viên và máy học sinh truy cập trực tiếp <code className="bg-slate-200 px-1 rounded">http://&lt;IP-máy-GV&gt;:3000</code>, tốc độ mili-giây và <strong>0 lượt đọc Firebase</strong>.
                 </li>
               </ul>
             </div>
