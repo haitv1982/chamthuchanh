@@ -58,6 +58,8 @@ import {
   fetchPresenceFromCloud,
   subscribeToPresenceCloud,
   subscribeQuotaStatus,
+  subscribeRtdbPermissionStatus,
+  resetRtdbPermissionStatus,
   hasLiveCloudSettings,
   resetCloudQuotaStatus,
   PRESENCE_CLOUD_TTL_MS,
@@ -420,11 +422,19 @@ export default function App() {
   // Trạng thái kết nối kênh thời gian thực (Server-Sent Events) tới máy chủ CSDL
   const [isRealtimeConnected, setIsRealtimeConnected] = useState<boolean>(false);
   const [cloudQuotaExhausted, setCloudQuotaExhausted] = useState<boolean>(false);
+  const [rtdbPermissionDenied, setRtdbPermissionDenied] = useState<boolean>(false);
 
   useEffect(() => {
-    return subscribeQuotaStatus((exhausted) => {
+    const unsubQuota = subscribeQuotaStatus((exhausted) => {
       setCloudQuotaExhausted(exhausted);
     });
+    const unsubPerm = subscribeRtdbPermissionStatus((denied) => {
+      setRtdbPermissionDenied(denied);
+    });
+    return () => {
+      unsubQuota();
+      unsubPerm();
+    };
   }, []);
 
   // Kênh thời gian thực liên thông dữ liệu tức thời giữa Máy Giáo Viên và tất cả Máy Học Sinh
@@ -2223,12 +2233,43 @@ export default function App() {
         isRealtimeConnected={isRealtimeConnected}
       />
 
+      {/* Cảnh báo cho Giáo viên nếu Realtime Database chưa bấm Publish ở tab Rules */}
+      {isTeacherRole && rtdbPermissionDenied && !isBackendConfigured() && (
+        <div className="bg-rose-50 border-b border-rose-300 text-rose-950 px-4 py-2.5 text-xs sm:text-sm">
+          <div className="w-full max-w-[98%] 2xl:max-w-[1900px] mx-auto flex flex-wrap items-center justify-between gap-2">
+            <span className="font-bold">
+              ⚠️ Firebase Realtime Database (<code className="bg-rose-200/70 px-1 rounded">thuchanh-59e31</code>) đang từ chối quyền ghi/đọc (PERMISSION_DENIED). Thầy/Cô hãy mở tab <strong>Rules</strong> trong Realtime Database và bấm nút xanh <strong>Publish</strong> để kích hoạt đồng bộ!
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  resetRtdbPermissionStatus();
+                  refreshSubmissionsAndStatus();
+                }}
+                className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-xs transition cursor-pointer"
+              >
+                Thử đồng bộ lại
+              </button>
+              <a
+                href="https://console.firebase.google.com/project/thuchanh-59e31/database/thuchanh-59e31-default-rtdb/rules"
+                target="_blank"
+                rel="noreferrer"
+                className="px-3 py-1 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-lg text-xs transition"
+              >
+                Mở tab Rules & Publish
+              </a>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Cảnh báo rõ ràng cho Giáo viên nếu Firebase Spark chạm hạn ngạch miễn phí 50.000 lượt đọc/ngày */}
       {isTeacherRole && cloudQuotaExhausted && !isBackendConfigured() && (
         <div className="bg-amber-50 border-b border-amber-300 text-amber-950 px-4 py-2.5 text-xs sm:text-sm">
           <div className="w-full max-w-[98%] 2xl:max-w-[1900px] mx-auto flex flex-wrap items-center justify-between gap-2">
             <span className="font-bold">
-              ⚠️ CSDL Firebase miễn phí (50.000 lượt đọc/ngày) đã hết lượt tạm thời nên chưa thể đồng bộ nút Mở khóa sang máy học sinh qua Vercel. Firebase tự động cấp lại lượt vào 15:00 chiều (giờ Việt Nam). Để dạy và mở khóa ngay bây giờ, thầy/cô có thể bật máy chủ nội bộ LAN (<code className="bg-amber-200/70 px-1 rounded">npm start</code> trên máy GV và cho học sinh vào thẳng <code className="bg-amber-200/70 px-1 rounded">http://&lt;IP-máy-GV&gt;:3000</code>).
+              ⚠️ CSDL Firebase miễn phí (50.000 lượt đọc/ngày) đã hết lượt tạm thời nên chưa thể đồng bộ nút Mở khóa sang máy học sinh qua hosting từ xa. Firebase tự động cấp lại lượt vào 15:00 chiều (giờ Việt Nam). Để dạy và mở khóa ngay bây giờ, thầy/cô có thể bật máy chủ nội bộ LAN (<code className="bg-amber-200/70 px-1 rounded">npm start</code> trên máy GV và cho học sinh vào thẳng <code className="bg-amber-200/70 px-1 rounded">http://&lt;IP-máy-GV&gt;:3000</code>).
             </span>
             <div className="flex items-center gap-2 shrink-0">
               <button

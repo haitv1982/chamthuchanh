@@ -14,12 +14,22 @@ import {
   deleteDoc,
   writeBatch,
   onSnapshot,
-  Unsubscribe,
   query,
   orderBy,
   where,
   limit,
 } from 'firebase/firestore';
+import {
+  getDatabase,
+  Database,
+  ref as rtdbRef,
+  set as rtdbSet,
+  update as rtdbUpdate,
+  get as rtdbGet,
+  remove as rtdbRemove,
+  onValue as rtdbOnValue,
+  onDisconnect as rtdbOnDisconnect,
+} from 'firebase/database';
 import { Submission, StudentRecord, ClassGradebookDocument } from '../types';
 import {
   sanitizeSubmission,
@@ -29,6 +39,7 @@ import {
 } from '../utils/storageManager';
 import { normalizeClassName } from '../data/classes';
 import firebaseConfigJson from '../../firebase-applet-config.json';
+import { RTDB_FIREBASE_CONFIG } from './rtdbConfig';
 
 export enum OperationType {
   CREATE = 'create',
@@ -80,8 +91,15 @@ function isQuotaError(err: any): boolean {
 }
 
 function isPermissionError(err: any): boolean {
+  const code = String(err?.code || '').toLowerCase();
   const msg = String(err?.message || err || '').toLowerCase();
-  return msg.includes('missing or insufficient permissions') || String(err?.code || '').includes('permission-denied');
+  return (
+    msg.includes('missing or insufficient permissions') ||
+    msg.includes('permission_denied') ||
+    msg.includes('permission denied') ||
+    code.includes('permission-denied') ||
+    code.includes('permission_denied')
+  );
 }
 
 async function withTimeout<T>(promise: Promise<T>, ms: number, fallbackValue: T): Promise<T> {
@@ -120,6 +138,37 @@ async function fetchWithTimeout(url: string, options: RequestInit = {}, timeoutM
   } finally {
     clearTimeout(timer);
   }
+}
+
+function toSafeRtdbKey(raw: string): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[.#$\[\]/\s]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return cleaned || 'item';
+}
+
+function stripUndefinedDeep<T>(value: T): T {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'number') {
+    return (Number.isFinite(value) ? value : 0) as unknown as T;
+  }
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, any> = {};
+    Object.entries(value as Record<string, any>).forEach(([k, v]) => {
+      if (v !== undefined) {
+        const safeKey = k.replace(/[.#$\[\]/]/g, '_') || 'k';
+        out[safeKey] = stripUndefinedDeep(v);
+      }
+    });
+    return out as T;
+  }
+  return value;
 }
 
 function toFirestoreValue(val: any): any {
@@ -192,12 +241,103 @@ async function patchFirestoreDocRest(
   }
 }
 
+async function restRtdbRequest<T = any>(
+  path: string,
+  method: 'GET' | 'PUT' | 'PATCH' | 'DELETE',
+  body?: any,
+  timeoutMs = 3500
+): Promise<{ ok: boolean; status: number; data: T | null }> {
+  const baseUrl = (RTDB_FIREBASE_CONFIG?.databaseURL || '').replace(/\/+$/, '');
+  if (!baseUrl) return { ok: false, status: 0, data: null };
+  try {
+    const cleanPath = path.replace(/^\/+|\/+$/g, '');
+    const url = `${baseUrl}/${cleanPath}.json`;
+    const res = await fetchWithTimeout(
+      url,
+      {
+        method,
+        headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      },
+      timeoutMs
+    );
+    if (res.status === 401 || res.status === 403) {
+      markRtdbPermissionDenied();
+      return { ok: false, status: res.status, data: null };
+    }
+    if (!res.ok) {
+      return { ok: false, status: res.status, data: null };
+    }
+    resetRtdbPermissionStatus();
+    if (method === 'DELETE') {
+      return { ok: true, status: res.status, data: null };
+    }
+    const json = await res.json().catch(() => null);
+    return { ok: true, status: res.status, data: json as T };
+  } catch {
+    return { ok: false, status: 0, data: null };
+  }
+}
+
 let app: FirebaseApp | null = null;
 let db: Firestore | null = null;
+let rtdbApp: FirebaseApp | null = null;
+let rtdb: Database | null = null;
 let isInitialized = false;
 
+let isRtdbPermissionDenied = false;
+const rtdbPermissionListeners = new Set<(denied: boolean) => void>();
+
+export function getIsRtdbPermissionDenied(): boolean {
+  return isRtdbPermissionDenied;
+}
+
+export function subscribeRtdbPermissionStatus(cb: (denied: boolean) => void): () => void {
+  rtdbPermissionListeners.add(cb);
+  cb(isRtdbPermissionDenied);
+  return () => {
+    rtdbPermissionListeners.delete(cb);
+  };
+}
+
+export function markRtdbPermissionDenied(): void {
+  if (!isRtdbPermissionDenied) {
+    isRtdbPermissionDenied = true;
+    console.warn('[Firebase RTDB] ⚠️ PERMISSION_DENIED: Vui lòng kiểm tra tab Rules trong Realtime Database và bấm nút Publish.');
+    rtdbPermissionListeners.forEach((cb) => {
+      try {
+        cb(true);
+      } catch {}
+    });
+  }
+}
+
+export function resetRtdbPermissionStatus(): void {
+  if (isRtdbPermissionDenied) {
+    isRtdbPermissionDenied = false;
+    rtdbPermissionListeners.forEach((cb) => {
+      try {
+        cb(false);
+      } catch {}
+    });
+  }
+}
+
+// 1. Ưu tiên khởi tạo Firebase Realtime Database (thuchanh-59e31) -> 0 lượt đọc Cloud Firestore
+try {
+  if (RTDB_FIREBASE_CONFIG?.databaseURL && RTDB_FIREBASE_CONFIG?.projectId) {
+    const existingRtdbApp = getApps().find((a) => a.name === 'labgradeRtdbApp');
+    rtdbApp = existingRtdbApp || initializeApp(RTDB_FIREBASE_CONFIG, 'labgradeRtdbApp');
+    rtdb = getDatabase(rtdbApp, RTDB_FIREBASE_CONFIG.databaseURL);
+    isInitialized = true;
+    console.log('[Firebase RTDB] ✅ Khởi tạo Realtime Database thành công (0 lượt đọc Firestore):', RTDB_FIREBASE_CONFIG.projectId);
+  }
+} catch (err) {
+  console.warn('[Firebase RTDB] Không thể khởi tạo Realtime Database:', err);
+}
+
 async function testConnection() {
-  if (!db) return;
+  if (!db || rtdb) return;
   try {
     await withTimeout(getDocFromServer(doc(db, 'test', 'connection')), 3500, null);
   } catch (error) {
@@ -209,43 +349,46 @@ async function testConnection() {
   }
 }
 
-try {
-  if (firebaseConfigJson && firebaseConfigJson.projectId) {
-    app = getApps().length === 0 ? initializeApp(firebaseConfigJson) : getApp();
-    const dbId = (firebaseConfigJson as any).firestoreDatabaseId;
-    const isCustomDb = Boolean(dbId && dbId !== '(default)');
-    try {
-      const localCacheConfig = {
-        localCache: persistentLocalCache({
-          tabManager: persistentMultipleTabManager(),
-        }),
-      };
-      db = isCustomDb
-        ? initializeFirestore(app, localCacheConfig, dbId)
-        : initializeFirestore(app, localCacheConfig);
-    } catch {
-      db = isCustomDb ? getFirestore(app, dbId) : getFirestore(app);
-    }
-    isInitialized = true;
-    console.log('[Firebase Cloud] ✅ Khởi tạo kết nối Firestore Cloud + Persistent Cache thành công:', firebaseConfigJson.projectId);
-    let alreadyTested = false;
-    try {
-      alreadyTested = typeof sessionStorage !== 'undefined' && sessionStorage.getItem('labgrade_fb_tested') === '1';
-      if (!alreadyTested && typeof sessionStorage !== 'undefined') {
-        sessionStorage.setItem('labgrade_fb_tested', '1');
+// 2. Chỉ khởi tạo Firestore dự phòng nếu RTDB chưa khả dụng (tránh mọi phát sinh lượt đọc Firestore)
+if (!rtdb) {
+  try {
+    if (firebaseConfigJson && firebaseConfigJson.projectId) {
+      app = getApps().find((a) => a.name === '[DEFAULT]') || initializeApp(firebaseConfigJson);
+      const dbId = (firebaseConfigJson as any).firestoreDatabaseId;
+      const isCustomDb = Boolean(dbId && dbId !== '(default)');
+      try {
+        const localCacheConfig = {
+          localCache: persistentLocalCache({
+            tabManager: persistentMultipleTabManager(),
+          }),
+        };
+        db = isCustomDb
+          ? initializeFirestore(app, localCacheConfig, dbId)
+          : initializeFirestore(app, localCacheConfig);
+      } catch {
+        db = isCustomDb ? getFirestore(app, dbId) : getFirestore(app);
       }
-    } catch {}
-    if (!alreadyTested) {
-      testConnection();
+      isInitialized = true;
+      console.log('[Firebase Cloud] ✅ Khởi tạo kết nối Firestore Cloud + Persistent Cache thành công:', firebaseConfigJson.projectId);
+      let alreadyTested = false;
+      try {
+        alreadyTested = typeof sessionStorage !== 'undefined' && sessionStorage.getItem('labgrade_fb_tested') === '1';
+        if (!alreadyTested && typeof sessionStorage !== 'undefined') {
+          sessionStorage.setItem('labgrade_fb_tested', '1');
+        }
+      } catch {}
+      if (!alreadyTested) {
+        testConnection();
+      }
     }
+  } catch (err) {
+    console.warn('[Firebase Cloud] Không thể khởi tạo Firestore:', err);
   }
-} catch (err) {
-  console.warn('[Firebase Cloud] Không thể khởi tạo Firestore:', err);
 }
 
 let isCloudQuotaExhausted = false;
 let quotaCooldownUntil = 0;
-const QUOTA_COOLDOWN_MS = 5 * 60 * 1000; // Tự động cho phép thử kết nối lại sau 5 phút (hữu ích sau mốc 15:00 VN)
+const QUOTA_COOLDOWN_MS = 5 * 60 * 1000;
 const quotaListeners = new Set<(exhausted: boolean) => void>();
 
 function notifyQuotaListeners(exhausted: boolean) {
@@ -257,6 +400,7 @@ function notifyQuotaListeners(exhausted: boolean) {
 }
 
 function canUseCloudQuota(): boolean {
+  if (rtdb) return true; // Realtime Database dùng hạn ngạch băng thông 10GB/tháng, không bị khóa 50k đọc/ngày
   if (!isCloudQuotaExhausted) return true;
   if (quotaCooldownUntil > 0 && Date.now() >= quotaCooldownUntil) {
     isCloudQuotaExhausted = false;
@@ -268,6 +412,7 @@ function canUseCloudQuota(): boolean {
 }
 
 export function getIsCloudQuotaExhausted(): boolean {
+  if (rtdb) return false;
   canUseCloudQuota();
   return isCloudQuotaExhausted;
 }
@@ -281,10 +426,11 @@ export function subscribeQuotaStatus(cb: (exhausted: boolean) => void): () => vo
 }
 
 export function markCloudQuotaExhausted(): void {
+  if (rtdb) return;
   quotaCooldownUntil = Date.now() + QUOTA_COOLDOWN_MS;
   if (!isCloudQuotaExhausted) {
     isCloudQuotaExhausted = true;
-    console.warn('[Firebase Cloud] ⚠️ Hạn ngạch đọc/ghi hàng ngày của Firebase Spark đã đạt giới hạn (resource-exhausted). Hệ thống tự động chuyển sang bộ nhớ đệm cục bộ và sẽ thử đồng bộ lại sau.');
+    console.warn('[Firebase Cloud] ⚠️ Hạn ngạch đọc/ghi hàng ngày của Firebase Spark đã đạt giới hạn.');
     notifyQuotaListeners(true);
   }
 }
@@ -297,10 +443,11 @@ export function resetCloudQuotaStatus(): void {
   }
 }
 
-export { db, isInitialized as isFirebaseReady };
+export const isRtdbActive = Boolean(rtdb);
+export { db, rtdb, isInitialized as isFirebaseReady };
 
 /**
- * Nén và làm sạch bài nộp trước khi ghi vào Cloud Firestore (đảm bảo luôn < 1MB / document và tiết kiệm băng thông)
+ * Nén và làm sạch bài nộp trước khi ghi lên Cloud
  */
 export function sanitizeSubmissionForCloud(sub: Submission): Submission {
   const clean = sanitizeSubmission(sub);
@@ -346,9 +493,32 @@ export function sanitizeSubmissionForCloud(sub: Submission): Submission {
 }
 
 /**
- * Đẩy một bài nộp lên Firebase Cloud Firestore (có timeout 4s + dự phòng REST API chống treo máy học sinh)
+ * Đẩy một bài nộp lên Firebase Cloud
  */
 export async function saveSubmissionToCloud(sub: Submission): Promise<boolean> {
+  if (rtdb) {
+    const cleanSub = sanitizeSubmissionForCloud(sub);
+    const dateKey = toSafeRtdbKey(cleanSub.practiceDate || getTodayDateString());
+    const safeSubId = toSafeRtdbKey(cleanSub.id);
+    const payload = stripUndefinedDeep({ ...cleanSub, practiceDate: dateKey });
+    const path = `labgrade/submissions/${dateKey}/${safeSubId}`;
+    try {
+      await withTimeoutReject(rtdbSet(rtdbRef(rtdb, path), payload), 4000, 'rtdbSaveSub');
+      resetRtdbPermissionStatus();
+      return true;
+    } catch (err: any) {
+      if (isPermissionError(err)) {
+        markRtdbPermissionDenied();
+        return false;
+      }
+      const restRes = await restRtdbRequest(path, 'PUT', payload, 3500);
+      if (!restRes.ok) {
+        console.warn('[Firebase RTDB] Lỗi lưu bài nộp:', err?.message || err);
+      }
+      return restRes.ok;
+    }
+  }
+
   if (!db || !canUseCloudQuota()) return false;
   const cleanSub = sanitizeSubmissionForCloud(sub);
   const payload = JSON.parse(JSON.stringify(cleanSub));
@@ -365,7 +535,6 @@ export async function saveSubmissionToCloud(sub: Submission): Promise<boolean> {
       handleFirestoreError(err, OperationType.WRITE, `submissions/${cleanSub.id}`);
       return false;
     }
-    // Dự phòng qua Firestore REST API nếu WebChannel SDK bị nghẽn/chặn ở mạng phòng máy
     const restOk = await patchFirestoreDocRest('submissions', cleanSub.id, payload, 3500);
     if (!restOk) {
       console.warn('[Firebase Cloud] Lỗi lưu bài nộp:', err?.message || err);
@@ -375,13 +544,44 @@ export async function saveSubmissionToCloud(sub: Submission): Promise<boolean> {
 }
 
 /**
- * Đẩy hàng loạt bài nộp lên Firebase Cloud Firestore
+ * Đẩy hàng loạt bài nộp lên Firebase Cloud
  */
 export async function batchSaveSubmissionsToCloud(submissions: Submission[]): Promise<boolean> {
+  if (rtdb) {
+    const activeRtdb = rtdb;
+    if (submissions.length === 0) return true;
+    try {
+      const groupedByDate = new Map<string, Record<string, any>>();
+      submissions.slice(0, 450).forEach((sub) => {
+        const cleanSub = sanitizeSubmissionForCloud(sub);
+        const dateKey = toSafeRtdbKey(cleanSub.practiceDate || getTodayDateString());
+        const safeSubId = toSafeRtdbKey(cleanSub.id);
+        const payload = stripUndefinedDeep({ ...cleanSub, practiceDate: dateKey });
+        const bucket = groupedByDate.get(dateKey) || {};
+        bucket[safeSubId] = payload;
+        groupedByDate.set(dateKey, bucket);
+      });
+
+      await Promise.all(
+        Array.from(groupedByDate.entries()).map(([dateKey, updates]) =>
+          withTimeoutReject(rtdbUpdate(rtdbRef(activeRtdb, `labgrade/submissions/${dateKey}`), updates), 5500, 'rtdbBatchSub')
+        )
+      );
+      resetRtdbPermissionStatus();
+      return true;
+    } catch (err: any) {
+      if (isPermissionError(err)) {
+        markRtdbPermissionDenied();
+      } else {
+        console.warn('[Firebase RTDB] Lỗi lưu batch bài nộp:', err?.message || err);
+      }
+      return false;
+    }
+  }
+
   if (!db || !canUseCloudQuota() || submissions.length === 0) return false;
   try {
     const batch = writeBatch(db);
-    // Giới hạn Firestore batch là tối đa 500 documents
     const toProcess = submissions.slice(0, 450);
     for (const sub of toProcess) {
       const cleanSub = sanitizeSubmissionForCloud(sub);
@@ -402,15 +602,52 @@ export async function batchSaveSubmissionsToCloud(submissions: Submission[]): Pr
 }
 
 /**
- * Tải danh sách bài nộp từ Firebase Cloud Firestore.
- * Mặc định ưu tiên lọc theo practiceDate (chỉ 1 điều kiện where -> KHÔNG cần Composite Index)
- * để giảm >90% lượt đọc Firebase Spark!
+ * Tải danh sách bài nộp từ Firebase Cloud
  */
 export async function fetchSubmissionsFromCloud(options?: {
   practiceDate?: string;
   machineNumber?: string;
   maxLimit?: number;
 }): Promise<Submission[]> {
+  if (rtdb) {
+    const maxLimit = options?.maxLimit ?? 150;
+    const targetDate = toSafeRtdbKey(options?.practiceDate || getTodayDateString());
+    const machineNumber = options?.machineNumber;
+    const path = `labgrade/submissions/${targetDate}`;
+    try {
+      let rawMap: Record<string, any> | null = null;
+      try {
+        const snap = await withTimeoutReject(rtdbGet(rtdbRef(rtdb, path)), 4000, 'rtdbFetchSubs');
+        resetRtdbPermissionStatus();
+        rawMap = snap.exists() ? snap.val() : null;
+      } catch (sdkErr: any) {
+        if (isPermissionError(sdkErr)) {
+          markRtdbPermissionDenied();
+          return [];
+        }
+        const restRes = await restRtdbRequest<Record<string, any>>(path, 'GET', undefined, 3500);
+        if (restRes.ok) rawMap = restRes.data;
+      }
+
+      if (!rawMap || typeof rawMap !== 'object') return [];
+      const results: Submission[] = [];
+      Object.entries(rawMap).forEach(([key, data]) => {
+        if (data && typeof data === 'object' && !String(data.id || key).startsWith('mock-')) {
+          const cleanSub = sanitizeSubmission({ ...data, id: data.id || key });
+          if (!machineNumber || cleanSub.machineNumber === machineNumber) {
+            results.push(cleanSub);
+          }
+        }
+      });
+      results.sort((a, b) => (b.latestSubmittedAt || '').localeCompare(a.latestSubmittedAt || ''));
+      return results.slice(0, maxLimit);
+    } catch (err: any) {
+      if (isPermissionError(err)) markRtdbPermissionDenied();
+      else console.warn('[Firebase RTDB] Lỗi đọc bài nộp:', err?.message || err);
+      return [];
+    }
+  }
+
   if (!db || !canUseCloudQuota()) return [];
   const maxLimit = options?.maxLimit ?? 150;
   const practiceDate = options?.practiceDate;
@@ -458,9 +695,54 @@ export async function fetchSubmissionsFromCloud(options?: {
 }
 
 /**
- * Xóa bài nộp trên Firebase Cloud Firestore (toàn bộ hoặc theo tên lớp)
+ * Xóa bài nộp trên Firebase Cloud (toàn bộ hoặc theo tên lớp)
  */
 export async function deleteSubmissionsFromCloud(className?: string): Promise<boolean> {
+  if (rtdb) {
+    const activeRtdb = rtdb;
+    try {
+      const snap = await withTimeoutReject(rtdbGet(rtdbRef(activeRtdb, 'labgrade/submissions')), 5000, 'rtdbDeleteSubsGet');
+      resetRtdbPermissionStatus();
+      if (!snap.exists()) return true;
+      const allDates = snap.val();
+      if (!allDates || typeof allDates !== 'object') return true;
+
+      const normTarget = className ? normalizeClassName(className) : '';
+      if (!normTarget) {
+        await Promise.all(
+          Object.keys(allDates).map((dateKey) =>
+            withTimeoutReject(rtdbRemove(rtdbRef(activeRtdb, `labgrade/submissions/${dateKey}`)), 5000, 'rtdbRemoveDateSubs')
+          )
+        );
+        return true;
+      }
+
+      const deletePromises: Promise<void>[] = [];
+      Object.entries(allDates).forEach(([dateKey, subsMap]) => {
+        if (!subsMap || typeof subsMap !== 'object') return;
+        const updates: Record<string, null> = {};
+        let hasMatches = false;
+        Object.entries(subsMap as Record<string, any>).forEach(([subKey, subVal]) => {
+          if (subVal && normalizeClassName(subVal.className || '') === normTarget) {
+            updates[subKey] = null;
+            hasMatches = true;
+          }
+        });
+        if (hasMatches) {
+          deletePromises.push(
+            withTimeoutReject(rtdbUpdate(rtdbRef(activeRtdb, `labgrade/submissions/${dateKey}`), updates), 5000, 'rtdbDeleteClassSubs')
+          );
+        }
+      });
+      await Promise.all(deletePromises);
+      return true;
+    } catch (err: any) {
+      if (isPermissionError(err)) markRtdbPermissionDenied();
+      else console.warn('[Firebase RTDB] Lỗi xóa bài nộp:', err?.message || err);
+      return false;
+    }
+  }
+
   if (!db || !canUseCloudQuota()) return false;
   try {
     const subCol = collection(db, 'submissions');
@@ -495,13 +777,48 @@ export async function deleteSubmissionsFromCloud(className?: string): Promise<bo
 }
 
 /**
- * Lắng nghe bài nộp thời gian thực HÔM NAY (Real-time Snapshot) từ Firebase Cloud Firestore.
- * Dùng 1 bộ lọc đơn where('practiceDate', '==', todayStr) để tránh tốn lượt đọc các ngày cũ và không cần index phức hợp.
+ * Lắng nghe bài nộp thời gian thực HÔM NAY
  */
 export function subscribeToSubmissionsCloud(
   onUpdate: (subs: Submission[]) => void,
   onError?: (err: any) => void
-): Unsubscribe | null {
+): (() => void) | null {
+  if (rtdb) {
+    try {
+      const todayStr = getTodayDateString();
+      const subNodeRef = rtdbRef(rtdb, `labgrade/submissions/${todayStr}`);
+      return rtdbOnValue(
+        subNodeRef,
+        (snapshot) => {
+          try {
+            resetRtdbPermissionStatus();
+            const val = snapshot.val();
+            const results: Submission[] = [];
+            if (val && typeof val === 'object') {
+              Object.entries(val).forEach(([key, data]: [string, any]) => {
+                if (data && typeof data === 'object' && !String(data.id || key).startsWith('mock-')) {
+                  results.push(sanitizeSubmission({ ...data, id: data.id || key }));
+                }
+              });
+            }
+            results.sort((a, b) => (b.latestSubmittedAt || '').localeCompare(a.latestSubmittedAt || ''));
+            onUpdate(results);
+          } catch (procErr) {
+            console.warn('[Firebase RTDB] Lỗi xử lý snapshot bài nộp:', procErr);
+          }
+        },
+        (err) => {
+          if (isPermissionError(err)) markRtdbPermissionDenied();
+          else console.warn('[Firebase RTDB] Snapshot submissions:', err?.message || err);
+          if (onError) onError(err);
+        }
+      );
+    } catch (err) {
+      console.warn('[Firebase RTDB] Không thể subscribe submissions:', err);
+      return null;
+    }
+  }
+
   if (!db || !canUseCloudQuota()) return null;
   try {
     const subCol = collection(db, 'submissions');
@@ -550,11 +867,41 @@ export function subscribeToSubmissionsCloud(
 
 let inFlightRosterFetch: Promise<StudentRecord[]> | null = null;
 
+function parseRosterPayload(data: any): StudentRecord[] {
+  if (!data) return [];
+  if (Array.isArray(data.students)) return data.students.filter(Boolean);
+  if (data.students && typeof data.students === 'object') {
+    return Object.values(data.students).filter(Boolean) as StudentRecord[];
+  }
+  return [];
+}
+
 /**
- * Lưu danh sách học sinh (Roster) lên Firebase Cloud Firestore
- * Dùng document đơn lẻ tối ưu chi phí Spark plan
+ * Lưu danh sách học sinh (Roster) lên Firebase Cloud
  */
 export async function saveRosterToCloud(roster: StudentRecord[]): Promise<boolean> {
+  if (rtdb) {
+    const payload = stripUndefinedDeep({
+      students: roster,
+      updatedAt: new Date().toISOString(),
+      count: roster.length,
+    });
+    const path = 'labgrade/student_roster';
+    try {
+      await withTimeoutReject(rtdbSet(rtdbRef(rtdb, path), payload), 5000, 'rtdbSaveRoster');
+      resetRtdbPermissionStatus();
+      return true;
+    } catch (err: any) {
+      if (isPermissionError(err)) {
+        markRtdbPermissionDenied();
+        return false;
+      }
+      const restRes = await restRtdbRequest(path, 'PUT', payload, 4000);
+      if (!restRes.ok) console.warn('[Firebase RTDB] Lỗi lưu danh sách học sinh:', err?.message || err);
+      return restRes.ok;
+    }
+  }
+
   if (!db || !canUseCloudQuota()) return false;
   try {
     const rosterRef = doc(db, 'app_settings', 'student_roster');
@@ -579,9 +926,42 @@ export async function saveRosterToCloud(roster: StudentRecord[]): Promise<boolea
 }
 
 /**
- * Tải danh sách học sinh (Roster) từ Firebase Cloud Firestore (chống gọi trùng lặp đồng thời)
+ * Tải danh sách học sinh (Roster) từ Firebase Cloud
  */
 export async function fetchRosterFromCloud(): Promise<StudentRecord[]> {
+  if (rtdb) {
+    if (inFlightRosterFetch) return inFlightRosterFetch;
+    inFlightRosterFetch = (async () => {
+      const path = 'labgrade/student_roster';
+      try {
+        try {
+          const snap = await withTimeoutReject(rtdbGet(rtdbRef(rtdb, path)), 4000, 'rtdbFetchRoster');
+          resetRtdbPermissionStatus();
+          if (snap.exists()) return parseRosterPayload(snap.val());
+          return [];
+        } catch (sdkErr: any) {
+          if (isPermissionError(sdkErr)) {
+            markRtdbPermissionDenied();
+            return [];
+          }
+          const restRes = await restRtdbRequest(path, 'GET', undefined, 3500);
+          if (restRes.ok && restRes.data) return parseRosterPayload(restRes.data);
+          return [];
+        }
+      } catch (err: any) {
+        if (isPermissionError(err)) markRtdbPermissionDenied();
+        else console.warn('[Firebase RTDB] Lỗi đọc danh sách học sinh:', err?.message || err);
+        return [];
+      }
+    })();
+
+    try {
+      return await inFlightRosterFetch;
+    } finally {
+      inFlightRosterFetch = null;
+    }
+  }
+
   if (!db || !canUseCloudQuota()) return [];
   if (inFlightRosterFetch) return inFlightRosterFetch;
 
@@ -619,7 +999,32 @@ export async function fetchRosterFromCloud(): Promise<StudentRecord[]> {
 export function subscribeToRosterCloud(
   onUpdate: (roster: StudentRecord[]) => void,
   onError?: (err: any) => void
-): Unsubscribe | null {
+): (() => void) | null {
+  if (rtdb) {
+    try {
+      return rtdbOnValue(
+        rtdbRef(rtdb, 'labgrade/student_roster'),
+        (snap) => {
+          try {
+            resetRtdbPermissionStatus();
+            if (snap.exists()) {
+              onUpdate(parseRosterPayload(snap.val()));
+            }
+          } catch (procErr) {
+            console.warn('[Firebase RTDB] Lỗi xử lý snapshot roster:', procErr);
+          }
+        },
+        (err) => {
+          if (isPermissionError(err)) markRtdbPermissionDenied();
+          else console.warn('[Firebase RTDB] Snapshot roster:', err?.message || err);
+          if (onError) onError(err);
+        }
+      );
+    } catch {
+      return null;
+    }
+  }
+
   if (!db || !canUseCloudQuota()) return null;
   try {
     const rosterRef = doc(db, 'app_settings', 'student_roster');
@@ -691,6 +1096,27 @@ function buildSettingsSignature(settings: CloudSessionSettings): string {
   });
 }
 
+function normalizeRtdbStringList(raw: any): string[] {
+  if (Array.isArray(raw)) return raw.filter((v) => typeof v === 'string' && v.trim());
+  if (raw && typeof raw === 'object') {
+    return Object.values(raw).filter((v): v is string => typeof v === 'string' && Boolean(v.trim()));
+  }
+  return [];
+}
+
+function parseRtdbSessionSettings(data: any): CloudSessionSettings {
+  return {
+    allowSubmission: typeof data?.allowSubmission === 'boolean' ? data.allowSubmission : undefined,
+    // Lưu ý: RTDB tự bỏ qua mảng rỗng [] khi ghi, nên khi đọc lại nếu không có khóa này nghĩa là danh sách rỗng []
+    allowedClasses: normalizeRtdbStringList(data?.allowedClasses),
+    lockedClasses: normalizeRtdbStringList(data?.lockedClasses),
+    teacherPin: typeof data?.teacherPin === 'string' && data.teacherPin.trim() ? data.teacherPin.trim() : undefined,
+    rosterVersion: typeof data?.rosterVersion === 'string' ? data.rosterVersion : undefined,
+    lockVersion: typeof data?.lockVersion === 'number' ? data.lockVersion : undefined,
+    updatedAt: typeof data?.updatedAt === 'string' ? data.updatedAt : undefined,
+  };
+}
+
 function updateSettingsMemoryCache(next: CloudSessionSettings, fromLiveSnapshot = false) {
   const merged: CloudSessionSettings = {
     ...(cachedCloudSettings || {}),
@@ -716,10 +1142,9 @@ function updateSettingsMemoryCache(next: CloudSessionSettings, fromLiveSnapshot 
 
 /**
  * Lưu cài đặt phiên thực hành (quyền nộp bài, danh sách lớp mở/khóa, mã pin, phiên bản danh sách...) lên Firebase Cloud
- * Có kiểm tra thay đổi (no-op detection) để không ghi trùng lặp tốn tài nguyên Firestore.
  */
 export async function saveSettingsToCloud(settings: CloudSessionSettings): Promise<boolean> {
-  if (!db || !canUseCloudQuota()) return false;
+  if (!rtdb && (!db || !canUseCloudQuota())) return false;
   const sig = buildSettingsSignature(settings);
   if (sig === lastWrittenSettingsSignature) {
     return true;
@@ -748,6 +1173,50 @@ export async function saveSettingsToCloud(settings: CloudSessionSettings): Promi
 
   updateSettingsMemoryCache(payload, false);
 
+  if (rtdb) {
+    // Khi danh sách rỗng [], chủ động gửi null trong rtdbUpdate để xóa danh sách cũ trên RTDB ngay lập tức
+    const rtdbPatch: Record<string, any> = {
+      updatedAt: nowIso,
+      lockVersion: payload.lockVersion,
+    };
+    if (typeof settings.allowSubmission === 'boolean') {
+      rtdbPatch.allowSubmission = settings.allowSubmission;
+    }
+    if (Array.isArray(settings.allowedClasses)) {
+      rtdbPatch.allowedClasses = settings.allowedClasses.length > 0 ? settings.allowedClasses : null;
+    }
+    if (Array.isArray(settings.lockedClasses)) {
+      rtdbPatch.lockedClasses = settings.lockedClasses.length > 0 ? settings.lockedClasses : null;
+    }
+    if (typeof settings.teacherPin === 'string') {
+      rtdbPatch.teacherPin = settings.teacherPin;
+    }
+    if (typeof settings.rosterVersion === 'string') {
+      rtdbPatch.rosterVersion = settings.rosterVersion;
+    }
+
+    const path = 'labgrade/session_config';
+    try {
+      await withTimeoutReject(rtdbUpdate(rtdbRef(rtdb, path), rtdbPatch), 3500, 'rtdbSaveSettings');
+      resetRtdbPermissionStatus();
+      lastWrittenSettingsSignature = sig;
+      return true;
+    } catch (err: any) {
+      if (isPermissionError(err)) {
+        markRtdbPermissionDenied();
+        return false;
+      }
+      const restRes = await restRtdbRequest(path, 'PATCH', rtdbPatch, 3500);
+      if (restRes.ok) {
+        lastWrittenSettingsSignature = sig;
+      } else {
+        console.warn('[Firebase RTDB] Lỗi lưu cài đặt:', err?.message || err);
+      }
+      return restRes.ok;
+    }
+  }
+
+  if (!db) return false;
   try {
     const settingsRef = doc(db, 'app_settings', 'session_config');
     await withTimeoutReject(setDoc(settingsRef, payload, { merge: true }), 3500, 'saveSettingsToCloud');
@@ -770,7 +1239,6 @@ export async function saveSettingsToCloud(settings: CloudSessionSettings): Promi
 
 /**
  * Tải cài đặt phiên thực hành (quyền nộp bài, mã pin, lớp mở/khóa...)
- * Ưu tiên dữ liệu từ listener thời gian thực và bộ nhớ đệm để KHÔNG lặp lại lượt đọc Firestore không cần thiết.
  */
 export async function fetchSettingsFromCloud(options?: { forceServer?: boolean }): Promise<CloudSessionSettings | null> {
   const forceServer = Boolean(options?.forceServer);
@@ -783,7 +1251,7 @@ export async function fetchSettingsFromCloud(options?: { forceServer?: boolean }
     }
   }
 
-  if (!canUseCloudQuota()) {
+  if (!rtdb && !canUseCloudQuota()) {
     return cachedCloudSettings;
   }
 
@@ -791,8 +1259,42 @@ export async function fetchSettingsFromCloud(options?: { forceServer?: boolean }
     return inFlightSettingsFetch;
   }
 
+  if (rtdb) {
+    inFlightSettingsFetch = (async () => {
+      const path = 'labgrade/session_config';
+      try {
+        const restRes = await restRtdbRequest(path, 'GET', undefined, 3000);
+        if (restRes.ok && restRes.data && typeof restRes.data === 'object') {
+          const parsed = parseRtdbSessionSettings(restRes.data);
+          updateSettingsMemoryCache(parsed, false);
+          return parsed;
+        }
+      } catch {}
+
+      try {
+        const snap = await withTimeoutReject(rtdbGet(rtdbRef(rtdb!, path)), 2500, 'rtdbFetchSettings');
+        resetRtdbPermissionStatus();
+        if (snap.exists() && snap.val() && typeof snap.val() === 'object') {
+          const parsed = parseRtdbSessionSettings(snap.val());
+          updateSettingsMemoryCache(parsed, false);
+          return parsed;
+        }
+        return cachedCloudSettings;
+      } catch (err: any) {
+        if (isPermissionError(err)) markRtdbPermissionDenied();
+        else console.warn('[Firebase RTDB] Lỗi đọc cài đặt phiên:', err?.message || err);
+        return cachedCloudSettings;
+      }
+    })();
+
+    try {
+      return await inFlightSettingsFetch;
+    } finally {
+      inFlightSettingsFetch = null;
+    }
+  }
+
   inFlightSettingsFetch = (async () => {
-    // 1. Thử truy vấn qua REST API với timeout 3s (ưu tiên cache HTTP bình thường trừ khi forceServer)
     try {
       if (firebaseConfigJson?.projectId && firebaseConfigJson?.apiKey) {
         const dbId = firebaseConfigJson.firestoreDatabaseId || '(default)';
@@ -842,7 +1344,6 @@ export async function fetchSettingsFromCloud(options?: { forceServer?: boolean }
       console.warn('[Firebase Cloud REST] Lỗi/timeout đọc cài đặt:', restErr);
     }
 
-    // 2. Dự phòng bằng Firestore JS SDK (hưởng lợi từ Persistent IndexedDB Cache)
     if (!db || !canUseCloudQuota()) return cachedCloudSettings;
     try {
       const settingsRef = doc(db, 'app_settings', 'session_config');
@@ -886,7 +1387,34 @@ export async function fetchSettingsFromCloud(options?: { forceServer?: boolean }
 export function subscribeToSettingsCloud(
   onUpdate: (settings: CloudSessionSettings) => void,
   onError?: (err: any) => void
-): Unsubscribe | null {
+): (() => void) | null {
+  if (rtdb) {
+    try {
+      return rtdbOnValue(
+        rtdbRef(rtdb, 'labgrade/session_config'),
+        (snap) => {
+          try {
+            resetRtdbPermissionStatus();
+            if (snap.exists() && snap.val() && typeof snap.val() === 'object') {
+              const nextSettings = parseRtdbSessionSettings(snap.val());
+              updateSettingsMemoryCache(nextSettings, true);
+              onUpdate(nextSettings);
+            }
+          } catch (procErr) {
+            console.warn('[Firebase RTDB] Lỗi xử lý snapshot cài đặt:', procErr);
+          }
+        },
+        (err) => {
+          if (isPermissionError(err)) markRtdbPermissionDenied();
+          else console.warn('[Firebase RTDB] Snapshot settings:', err?.message || err);
+          if (onError) onError(err);
+        }
+      );
+    } catch {
+      return null;
+    }
+  }
+
   if (!db || !canUseCloudQuota()) return null;
   try {
     const settingsRef = doc(db, 'app_settings', 'session_config');
@@ -937,12 +1465,51 @@ const gradebookReadCache = new Map<string, { doc: ClassGradebookDocument; cached
 const GRADEBOOK_CACHE_TTL_MS = 10 * 60 * 1000;
 
 /**
- * Lưu Bảng Tổng Hợp Điểm Vĩnh Viễn của 1 lớp (SP1, SP2,...) lên Firestore collection `gradebooks/{normClass}`
+ * Lưu Bảng Tổng Hợp Điểm Vĩnh Viễn của 1 lớp (SP1, SP2,...) lên Cloud
  */
 export async function saveClassGradebookToCloud(gradebook: ClassGradebookDocument): Promise<boolean> {
-  if (!db || !canUseCloudQuota() || !gradebook?.className) return false;
+  if (!gradebook?.className) return false;
   const normCls = normalizeClassName(gradebook.className);
   if (!normCls) return false;
+
+  if (rtdb) {
+    const safeCls = toSafeRtdbKey(normCls);
+    const path = `labgrade/gradebooks/${safeCls}`;
+    try {
+      let finalDoc: ClassGradebookDocument = { ...gradebook, className: normCls };
+      const cachedEntry = gradebookReadCache.get(normCls);
+      let existingData: ClassGradebookDocument | null =
+        cachedEntry && Date.now() - cachedEntry.cachedAt < GRADEBOOK_CACHE_TTL_MS
+          ? cachedEntry.doc
+          : null;
+
+      if (!existingData) {
+        const snap = await withTimeout(rtdbGet(rtdbRef(rtdb, path)), 3500, null);
+        if (snap && snap.exists()) {
+          existingData = snap.val() as ClassGradebookDocument;
+        }
+      }
+      if (existingData) {
+        const mergedMap = mergeGradebooksClient({ [normCls]: existingData }, { [normCls]: finalDoc });
+        finalDoc = mergedMap[normCls] || finalDoc;
+      }
+
+      const payload = stripUndefinedDeep(finalDoc);
+      gradebookReadCache.set(normCls, { doc: finalDoc, cachedAt: Date.now() });
+      await withTimeoutReject(rtdbSet(rtdbRef(rtdb, path), payload), 3500, 'rtdbSaveGradebook');
+      resetRtdbPermissionStatus();
+      return true;
+    } catch (err: any) {
+      if (isPermissionError(err)) {
+        markRtdbPermissionDenied();
+        return false;
+      }
+      const restRes = await restRtdbRequest(path, 'PUT', stripUndefinedDeep(gradebook), 3500);
+      return restRes.ok;
+    }
+  }
+
+  if (!db || !canUseCloudQuota()) return false;
   const docPath = `gradebooks/${normCls}`;
   try {
     const ref = doc(db, 'gradebooks', normCls);
@@ -995,16 +1562,63 @@ export async function saveClassGradebookToCloud(gradebook: ClassGradebookDocumen
 }
 
 /**
- * Cập nhật ngay kết quả SP1, SP2,... từ 1 bài nộp vào Bảng Tổng Hợp Điểm Vĩnh Viễn trên Cloud Firestore
- * Tái sử dụng cache nội bộ hoặc localClassGradebook để tránh phát sinh 1 lượt đọc getDoc trước mỗi lần lưu.
+ * Cập nhật ngay kết quả SP1, SP2,... từ 1 bài nộp vào Bảng Tổng Hợp Điểm Vĩnh Viễn trên Cloud
  */
 export async function saveSubmissionIntoCloudGradebook(
   sub: Submission,
   localClassGradebook?: ClassGradebookDocument
 ): Promise<boolean> {
-  if (!db || !canUseCloudQuota() || !sub?.className || !sub?.assignmentId) return false;
+  if (!sub?.className || !sub?.assignmentId) return false;
   const normCls = normalizeClassName(sub.className);
   if (!normCls) return false;
+
+  if (rtdb) {
+    const safeCls = toSafeRtdbKey(normCls);
+    const path = `labgrade/gradebooks/${safeCls}`;
+    try {
+      const currentMap: Record<string, ClassGradebookDocument> = {};
+      const cachedEntry = gradebookReadCache.get(normCls);
+
+      if (cachedEntry && Date.now() - cachedEntry.cachedAt < GRADEBOOK_CACHE_TTL_MS) {
+        currentMap[normCls] = cachedEntry.doc;
+      } else if (!localClassGradebook) {
+        const snap = await withTimeout(rtdbGet(rtdbRef(rtdb, path)), 3000, null);
+        if (snap && snap.exists()) {
+          currentMap[normCls] = snap.val() as ClassGradebookDocument;
+        }
+      }
+
+      if (localClassGradebook) {
+        const mergedSeed = mergeGradebooksClient(currentMap, { [normCls]: localClassGradebook });
+        if (mergedSeed[normCls]) currentMap[normCls] = mergedSeed[normCls];
+      }
+
+      const updatedMap = upsertGradebookFromSubmissionClient(currentMap, sub);
+      const targetDoc = updatedMap[normCls];
+      if (!targetDoc) return false;
+      gradebookReadCache.set(normCls, { doc: targetDoc, cachedAt: Date.now() });
+      const payload = stripUndefinedDeep(targetDoc);
+
+      try {
+        await withTimeoutReject(rtdbSet(rtdbRef(rtdb, path), payload), 3500, 'rtdbSaveSubGradebook');
+        resetRtdbPermissionStatus();
+        return true;
+      } catch (writeErr: any) {
+        if (isPermissionError(writeErr)) {
+          markRtdbPermissionDenied();
+          return false;
+        }
+        const restRes = await restRtdbRequest(path, 'PUT', payload, 3500);
+        return restRes.ok;
+      }
+    } catch (err: any) {
+      if (isPermissionError(err)) markRtdbPermissionDenied();
+      else console.warn('[Firebase RTDB] Lỗi cập nhật bảng điểm:', err?.message || err);
+      return false;
+    }
+  }
+
+  if (!db || !canUseCloudQuota()) return false;
   const docPath = `gradebooks/${normCls}`;
   try {
     const ref = doc(db, 'gradebooks', normCls);
@@ -1051,12 +1665,12 @@ export async function saveSubmissionIntoCloudGradebook(
 }
 
 /**
- * Lưu đồng loạt toàn bộ Bảng Tổng Hợp Điểm Vĩnh Viễn các lớp lên Firestore Cloud
+ * Lưu đồng loạt toàn bộ Bảng Tổng Hợp Điểm Vĩnh Viễn các lớp lên Cloud
  */
 export async function batchSaveGradebooksToCloud(
   gradebooks: Record<string, ClassGradebookDocument>
 ): Promise<boolean> {
-  if (!db || !canUseCloudQuota() || !gradebooks) return false;
+  if ((!rtdb && (!db || !canUseCloudQuota())) || !gradebooks) return false;
   const entries = Object.values(gradebooks).filter((g) => g && g.className && Object.keys(g.students || {}).length > 0);
   if (entries.length === 0) return true;
   try {
@@ -1067,7 +1681,7 @@ export async function batchSaveGradebooksToCloud(
   } catch (err: any) {
     if (isQuotaError(err)) {
       markCloudQuotaExhausted();
-    } else {
+    } else if (!rtdb) {
       handleFirestoreError(err, OperationType.WRITE, 'gradebooks');
     }
     return false;
@@ -1075,9 +1689,49 @@ export async function batchSaveGradebooksToCloud(
 }
 
 /**
- * Tải toàn bộ Bảng Tổng Hợp Điểm Vĩnh Viễn các lớp từ Cloud Firestore (rất nhẹ: tối đa ~13-20 doc)
+ * Tải toàn bộ Bảng Tổng Hợp Điểm Vĩnh Viễn các lớp từ Cloud
  */
 export async function fetchAllGradebooksFromCloud(): Promise<Record<string, ClassGradebookDocument>> {
+  if (rtdb) {
+    const path = 'labgrade/gradebooks';
+    try {
+      let rawMap: Record<string, any> | null = null;
+      try {
+        const snap = await withTimeoutReject(rtdbGet(rtdbRef(rtdb, path)), 4000, 'rtdbFetchGradebooks');
+        resetRtdbPermissionStatus();
+        rawMap = snap.exists() ? snap.val() : null;
+      } catch (sdkErr: any) {
+        if (isPermissionError(sdkErr)) {
+          markRtdbPermissionDenied();
+          return {};
+        }
+        const restRes = await restRtdbRequest<Record<string, any>>(path, 'GET', undefined, 3500);
+        if (restRes.ok) rawMap = restRes.data;
+      }
+
+      if (!rawMap || typeof rawMap !== 'object') return {};
+      const map: Record<string, ClassGradebookDocument> = {};
+      const now = Date.now();
+      Object.entries(rawMap).forEach(([key, data]) => {
+        if (data && typeof data === 'object' && (data.className || key)) {
+          const normCls = normalizeClassName(data.className || key);
+          const gbDoc: ClassGradebookDocument = {
+            className: normCls,
+            students: data.students || {},
+            updatedAt: data.updatedAt || new Date().toISOString(),
+          };
+          map[normCls] = gbDoc;
+          gradebookReadCache.set(normCls, { doc: gbDoc, cachedAt: now });
+        }
+      });
+      return map;
+    } catch (err: any) {
+      if (isPermissionError(err)) markRtdbPermissionDenied();
+      else console.warn('[Firebase RTDB] Lỗi đọc bảng điểm:', err?.message || err);
+      return {};
+    }
+  }
+
   if (!db || !canUseCloudQuota()) return {};
   try {
     const colRef = collection(db, 'gradebooks');
@@ -1110,9 +1764,29 @@ export async function fetchAllGradebooksFromCloud(): Promise<Record<string, Clas
 }
 
 /**
- * Xóa bảng điểm vĩnh viễn trên Cloud Firestore (chỉ khi giáo viên chủ động xác nhận xóa)
+ * Xóa bảng điểm vĩnh viễn trên Cloud (chỉ khi giáo viên chủ động xác nhận xóa)
  */
 export async function deleteGradebooksFromCloud(className?: string): Promise<boolean> {
+  if (rtdb) {
+    try {
+      if (className && className !== 'Tất cả') {
+        const normCls = normalizeClassName(className);
+        gradebookReadCache.delete(normCls);
+        await withTimeoutReject(rtdbRemove(rtdbRef(rtdb, `labgrade/gradebooks/${toSafeRtdbKey(normCls)}`)), 4500, 'rtdbDeleteGb');
+        resetRtdbPermissionStatus();
+        return true;
+      }
+      gradebookReadCache.clear();
+      await withTimeoutReject(rtdbRemove(rtdbRef(rtdb, 'labgrade/gradebooks')), 4500, 'rtdbDeleteAllGbs');
+      resetRtdbPermissionStatus();
+      return true;
+    } catch (err: any) {
+      if (isPermissionError(err)) markRtdbPermissionDenied();
+      else console.warn('[Firebase RTDB] Lỗi xóa bảng điểm:', err?.message || err);
+      return false;
+    }
+  }
+
   if (!db || !canUseCloudQuota()) return false;
   try {
     if (className && className !== 'Tất cả') {
@@ -1153,6 +1827,7 @@ export interface OnlinePresenceRecord {
 }
 
 export const PRESENCE_CLOUD_TTL_MS = 180000;
+const presenceClientIdMap = new Map<string, string>();
 
 export function buildPresenceDocId(clientId: string, className?: string, machineNumber?: string): string {
   const cleanMach = (machineNumber || '').trim();
@@ -1165,7 +1840,7 @@ export function buildPresenceDocId(clientId: string, className?: string, machine
 }
 
 /**
- * Cập nhật trạng thái Online / Offline của máy học sinh lên Cloud Firestore (dành cho Vercel)
+ * Cập nhật trạng thái Online / Offline của máy học sinh lên Cloud (hỗ trợ onDisconnect tức thời trên RTDB)
  */
 export async function updatePresenceCloud(info: {
   clientId: string;
@@ -1174,8 +1849,60 @@ export async function updatePresenceCloud(info: {
   studentLeader: string;
   online: boolean;
 }): Promise<boolean> {
-  if (!db || !canUseCloudQuota()) return false;
   const docId = buildPresenceDocId(info.clientId, info.className, info.machineNumber);
+  presenceClientIdMap.set(docId, info.clientId);
+
+  if (rtdb) {
+    const path = `labgrade/lab_presence/${docId}`;
+    const presenceRef = rtdbRef(rtdb, path);
+    try {
+      if (!info.online || !info.machineNumber.trim()) {
+        await withTimeout(
+          rtdbSet(presenceRef, {
+            id: docId,
+            clientId: info.clientId || 'anon',
+            machineNumber: info.machineNumber || '',
+            className: info.className || '',
+            studentLeader: info.studentLeader || '',
+            lastSeen: 0,
+            online: false,
+          }),
+          3500,
+          undefined
+        );
+        return true;
+      }
+
+      const offlinePayload = {
+        id: docId,
+        clientId: info.clientId || 'anon',
+        machineNumber: info.machineNumber.trim(),
+        className: info.className || '',
+        studentLeader: (info.studentLeader || '').trim(),
+        lastSeen: 0,
+        online: false,
+      };
+      // Đăng ký tự động báo Offline trên máy chủ Google Firebase khi học sinh đóng tab hoặc mất mạng
+      rtdbOnDisconnect(presenceRef).set(offlinePayload).catch(() => {});
+
+      await withTimeout(
+        rtdbSet(presenceRef, {
+          ...offlinePayload,
+          lastSeen: Date.now(),
+          online: true,
+        }),
+        3500,
+        undefined
+      );
+      resetRtdbPermissionStatus();
+      return true;
+    } catch (err: any) {
+      if (isPermissionError(err)) markRtdbPermissionDenied();
+      return false;
+    }
+  }
+
+  if (!db || !canUseCloudQuota()) return false;
   try {
     const ref = doc(db, 'lab_presence', docId);
     if (!info.online || !info.machineNumber.trim()) {
@@ -1226,10 +1953,31 @@ export async function updatePresenceCloud(info: {
 }
 
 /**
- * Gửi tín hiệu Offline ngay khi học sinh đóng tab trình duyệt trên Vercel (keepalive REST)
+ * Gửi tín hiệu Offline ngay khi học sinh đóng tab trình duyệt (keepalive REST)
  */
 export function markPresenceOfflineBeaconCloud(docId: string): void {
-  if (!canUseCloudQuota() || !docId || !firebaseConfigJson?.projectId || !firebaseConfigJson?.apiKey) return;
+  if (!docId) return;
+  if (rtdb) {
+    try {
+      const baseUrl = (RTDB_FIREBASE_CONFIG?.databaseURL || '').replace(/\/+$/, '');
+      if (!baseUrl) return;
+      const clientId = presenceClientIdMap.get(docId) || 'anon';
+      const url = `${baseUrl}/labgrade/lab_presence/${encodeURIComponent(docId)}.json`;
+      fetch(url, {
+        method: 'PATCH',
+        keepalive: true,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clientId,
+          online: false,
+          lastSeen: 0,
+        }),
+      }).catch(() => {});
+    } catch {}
+    return;
+  }
+
+  if (!canUseCloudQuota() || !firebaseConfigJson?.projectId || !firebaseConfigJson?.apiKey) return;
   try {
     const dbId = firebaseConfigJson.firestoreDatabaseId || '(default)';
     const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfigJson.projectId}/databases/${dbId}/documents/lab_presence/${encodeURIComponent(docId)}?updateMask.fieldPaths=online&updateMask.fieldPaths=lastSeen&key=${firebaseConfigJson.apiKey}`;
@@ -1247,10 +1995,41 @@ export function markPresenceOfflineBeaconCloud(docId: string): void {
   } catch {}
 }
 
+function parseRtdbPresenceMap(rawMap: any): OnlinePresenceRecord[] {
+  if (!rawMap || typeof rawMap !== 'object') return [];
+  const cutoff = Date.now() - PRESENCE_CLOUD_TTL_MS;
+  const list: OnlinePresenceRecord[] = [];
+  Object.entries(rawMap).forEach(([key, data]: [string, any]) => {
+    if (data && typeof data === 'object' && data.online !== false && Number(data.lastSeen) > cutoff && data.machineNumber) {
+      list.push({
+        id: key,
+        clientId: data.clientId || key,
+        machineNumber: data.machineNumber,
+        className: data.className || '',
+        studentLeader: data.studentLeader || '',
+        lastSeen: Number(data.lastSeen),
+        online: true,
+      });
+    }
+  });
+  return list;
+}
+
 /**
- * Tải danh sách máy học sinh đang Online từ Cloud Firestore (chỉ lọc online == true)
+ * Tải danh sách máy học sinh đang Online từ Cloud
  */
 export async function fetchPresenceFromCloud(): Promise<OnlinePresenceRecord[]> {
+  if (rtdb) {
+    try {
+      const snap = await withTimeoutReject(rtdbGet(rtdbRef(rtdb, 'labgrade/lab_presence')), 4000, 'rtdbFetchPresence');
+      resetRtdbPermissionStatus();
+      return snap.exists() ? parseRtdbPresenceMap(snap.val()) : [];
+    } catch (err: any) {
+      if (isPermissionError(err)) markRtdbPermissionDenied();
+      return [];
+    }
+  }
+
   if (!db || !canUseCloudQuota()) return [];
   try {
     const colRef = collection(db, 'lab_presence');
@@ -1280,12 +2059,32 @@ export async function fetchPresenceFromCloud(): Promise<OnlinePresenceRecord[]> 
 }
 
 /**
- * Lắng nghe trạng thái Online / Offline theo thời gian thực (chỉ bật ở Máy Chiếu / Giáo Viên trên Vercel)
+ * Lắng nghe trạng thái Online / Offline theo thời gian thực (chỉ bật ở Máy Chiếu / Giáo Viên)
  */
 export function subscribeToPresenceCloud(
   onUpdate: (machines: OnlinePresenceRecord[]) => void,
   onError?: (err: any) => void
-): Unsubscribe | null {
+): (() => void) | null {
+  if (rtdb) {
+    try {
+      return rtdbOnValue(
+        rtdbRef(rtdb, 'labgrade/lab_presence'),
+        (snap) => {
+          try {
+            resetRtdbPermissionStatus();
+            onUpdate(snap.exists() ? parseRtdbPresenceMap(snap.val()) : []);
+          } catch {}
+        },
+        (err) => {
+          if (isPermissionError(err)) markRtdbPermissionDenied();
+          if (onError) onError(err);
+        }
+      );
+    } catch {
+      return null;
+    }
+  }
+
   if (!db || !canUseCloudQuota()) return null;
   try {
     const colRef = collection(db, 'lab_presence');

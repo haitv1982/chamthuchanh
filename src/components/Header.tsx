@@ -45,6 +45,7 @@ import {
 import { realtimeSync } from '../utils/realtimeSync';
 import {
   isFirebaseReady,
+  isRtdbActive,
   saveSettingsToCloud,
   fetchSettingsFromCloud,
   getCachedCloudSettings,
@@ -1008,13 +1009,17 @@ export const Header: React.FC<HeaderProps> = ({
               </button>
             </div>
 
-            {/* Thẻ CSDL Đám Mây Firebase Firestore (Lưu trữ vĩnh viễn) */}
+            {/* Thẻ CSDL Đám Mây Firebase (Lưu trữ vĩnh viễn) */}
             {isFirebaseReady && (
               <div className="p-3.5 rounded-2xl bg-gradient-to-br from-cyan-50 via-blue-50 to-indigo-50 border border-cyan-200 shadow-2xs space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-black text-cyan-950 flex items-center gap-1.5">
                     <Cloud className="w-4 h-4 text-cyan-600" />
-                    <span>CSDL Đám Mây Firebase Firestore (Miễn Phí Vĩnh Viễn)</span>
+                    <span>
+                      {isRtdbActive
+                        ? 'Firebase Realtime Database (Không giới hạn 50k lượt/ngày)'
+                        : 'CSDL Đám Mây Firebase Firestore (Miễn Phí Vĩnh Viễn)'}
+                    </span>
                   </span>
                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-black bg-emerald-100 text-emerald-800 border border-emerald-300">
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
@@ -1022,7 +1027,9 @@ export const Header: React.FC<HeaderProps> = ({
                   </span>
                 </div>
                 <p className="text-[11px] text-cyan-900 leading-relaxed font-medium">
-                  ☁️ Toàn bộ bài nộp thực hành của học sinh và danh sách lớp được tự động lưu trữ vĩnh viễn trên Cloud Firestore. Khi máy tính học sinh tắt hoặc bị đóng băng ổ cứng, bài nộp và điểm số vẫn còn nguyên 100%. Thầy/Cô về nhà chỉ cần mở link Vercel từ điện thoại hoặc máy tính là xem và xuất Excel được ngay!
+                  {isRtdbActive
+                    ? '☁️ Hệ thống đang đồng bộ trực tiếp qua Firebase Realtime Database (thuchanh-59e31) với hạn mức 10 GB băng thông/tháng, không bị khóa 50.000 lượt đọc/ngày và chạy mượt ngay trên GitHub Pages miễn phí. Khi máy tính học sinh tắt hoặc đóng băng ổ cứng, bài nộp và điểm số vẫn còn nguyên 100%!'
+                    : '☁️ Toàn bộ bài nộp thực hành của học sinh và danh sách lớp được tự động lưu trữ vĩnh viễn trên Cloud Firestore. Khi máy tính học sinh tắt hoặc bị đóng băng ổ cứng, bài nộp và điểm số vẫn còn nguyên 100%.'}
                 </p>
               </div>
             )}
@@ -1037,7 +1044,9 @@ export const Header: React.FC<HeaderProps> = ({
                     <span>
                       {isBackendConfigured()
                         ? `Đang kết nối thời gian thực ${pingResult?.latencyMs ? `(${pingResult.latencyMs} ms)` : ''}`
-                        : 'Đang đồng bộ Cloud Firestore (Vercel Miễn Phí)'}
+                        : isRtdbActive
+                          ? 'Đang đồng bộ Realtime Database (thuchanh-59e31)'
+                          : 'Đang đồng bộ Cloud Firestore'}
                     </span>
                   </span>
                 ) : pingResult && !pingResult.ok ? (
@@ -1165,7 +1174,7 @@ export const Header: React.FC<HeaderProps> = ({
               </div>
               <p className="text-[11px] text-slate-500 leading-relaxed">
                 {isStaticHosting() ? (
-                  <>Đang mở qua trang web từ xa (HTTPS Vercel). Lưu ý: trình duyệt không cho phép trang HTTPS Vercel kết nối trực tiếp vào địa chỉ HTTP nội bộ (<code className="bg-slate-100 px-1 rounded">http://192.168...</code>). Để dùng chế độ LAN dự phòng, thầy/cô mở thẳng link <code className="bg-slate-100 px-1 rounded">http://&lt;IP-máy-GV&gt;:3000</code> trên trình duyệt máy học sinh.</>
+                  <>Đang mở qua trang web từ xa (GitHub Pages / HTTPS). Lưu ý: trình duyệt không cho phép trang HTTPS kết nối trực tiếp vào địa chỉ HTTP nội bộ (<code className="bg-slate-100 px-1 rounded">http://192.168...</code>). Để dùng chế độ LAN dự phòng, thầy/cô mở thẳng link <code className="bg-slate-100 px-1 rounded">http://&lt;IP-máy-GV&gt;:3000</code> trên trình duyệt máy học sinh.</>
                 ) : (
                   <>Hệ thống đang chạy trực tiếp trên máy chủ phòng máy. Các máy con cùng mạng chỉ cần vào URL mạng LAN ở khung phía trên.</>
                 )}
@@ -1202,18 +1211,18 @@ export const Header: React.FC<HeaderProps> = ({
               )}
             </div>
 
-            {/* Hướng dẫn chi tiết: Chạy Vercel + Firebase Miễn phí 100% hoặc LAN nội bộ */}
+            {/* Hướng dẫn chi tiết: Chạy GitHub Pages + Firebase Realtime Database hoặc LAN nội bộ */}
             <div className="p-3 bg-slate-50 border border-slate-200 rounded-2xl text-[11px] text-slate-700 space-y-1.5">
               <p className="font-bold flex items-center gap-1 text-slate-900">
                 <Sparkles className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                <span>2 Chế độ vận hành tách biệt (Từ xa vs Mạng LAN Dự phòng):</span>
+                <span>2 Chế độ vận hành tách biệt (Từ xa Miễn phí vs Mạng LAN Dự phòng):</span>
               </p>
               <ul className="list-disc pl-4 space-y-1 text-slate-600 leading-relaxed">
                 <li>
-                  <strong>Chế độ Từ xa (Vercel + Firebase Cloud - Miễn phí):</strong> Dùng cho link <code className="bg-slate-200 px-1 rounded">https://chamthuchanh.vercel.app</code> (để trống ô URL máy chủ ở trên). Mọi thao tác Mở/Khóa lớp, bảng điểm SP1, SP2... và trạng thái Online/Offline đồng bộ qua Cloud Firestore với bộ nhớ đệm tiết kiệm tối đa lượt đọc.
+                  <strong>Chế độ Từ xa (GitHub Pages + Realtime Database - Miễn phí):</strong> Không cần Vercel, không cần Render (để trống ô URL máy chủ ở trên). Mọi thao tác Mở/Khóa lớp, bảng điểm SP1, SP2... và trạng thái Online/Offline đồng bộ tức thời qua Firebase Realtime Database.
                 </li>
                 <li>
-                  <strong>Chế độ LAN Nội bộ (Dự phòng khi hết hạn mức Firebase hoặc mất Internet):</strong> Chạy <code className="bg-slate-200 px-1 rounded">npm start</code> (hoặc file <code className="bg-slate-200 px-1 rounded">CHAY_PHONG_MAY_LAN.bat</code>) trên máy giáo viên. Cả máy giáo viên và máy học sinh truy cập trực tiếp <code className="bg-slate-200 px-1 rounded">http://&lt;IP-máy-GV&gt;:3000</code>, tốc độ mili-giây và <strong>0 lượt đọc Firebase</strong>.
+                  <strong>Chế độ LAN Nội bộ (Dự phòng khi mất Internet phòng máy):</strong> Chạy <code className="bg-slate-200 px-1 rounded">npm start</code> (hoặc file <code className="bg-slate-200 px-1 rounded">CHAY_PHONG_MAY_LAN.bat</code>) trên máy giáo viên. Cả máy giáo viên và máy học sinh truy cập trực tiếp <code className="bg-slate-200 px-1 rounded">http://&lt;IP-máy-GV&gt;:3000</code>, tốc độ mili-giây.
                 </li>
               </ul>
             </div>
